@@ -3,6 +3,7 @@
   var latestEq = null;
   var dispBars = [];
   var rafRunning = false;
+  var idePrefs = { sticker_enabled: true, sticker_size: 220, wp_enabled: true };
 
   function ensureStyle(id) {
     var el = document.getElementById(id);
@@ -115,6 +116,7 @@
 
     wpTimer = setTimeout(function () {
       ensureStyle("doki-live-style").textContent = css;
+      applyIdePrefs(idePrefs);
       if (veil) {
         veil.style.transition = "opacity " + ms + "ms cubic-bezier(0.22, 1, 0.36, 1)";
         veil.style.opacity = "0";
@@ -126,7 +128,7 @@
         img.src = stSrc;
         void img.offsetWidth;
         img.style.transition = "opacity " + ms + "ms cubic-bezier(0.22, 1, 0.36, 1), transform " + ms + "ms cubic-bezier(0.22, 1, 0.36, 1)";
-        img.style.opacity = "1";
+        img.style.opacity = idePrefs.sticker_enabled ? "1" : "0";
         img.style.transform = "none";
       }
     }, 130);
@@ -163,7 +165,7 @@
     c.style.display = "block";
     var dpr = Math.min(2, window.devicePixelRatio || 1);
     var w = Math.round(rect.width);
-    var h = Math.round(Math.min(Math.max(40, msg.h * 0.45), rect.height * 0.25));
+    var h = Math.round(Math.min(Math.max(40, msg.ide_h || msg.h * 0.45), rect.height * 0.35));
     if (c.width !== Math.round(w * dpr)) c.width = Math.round(w * dpr);
     if (c.height !== Math.round(h * dpr)) c.height = Math.round(h * dpr);
     var hPx = h + "px";
@@ -219,16 +221,18 @@
       }
       ctx.lineTo(w, h);
       ctx.closePath();
+      var op = (typeof msg.ide_op === "number" ? msg.ide_op : 0.22);
       var gr = ctx.createLinearGradient(0, 0, w, 0);
-      gr.addColorStop(0, lerpColor(stops, 0, 0.20 * vis));
-      gr.addColorStop(0.5, lerpColor(stops, 0.5, 0.20 * vis));
-      gr.addColorStop(1, lerpColor(stops, 1, 0.20 * vis));
+      gr.addColorStop(0, lerpColor(stops, 0, op * vis));
+      gr.addColorStop(0.5, lerpColor(stops, 0.5, op * vis));
+      gr.addColorStop(1, lerpColor(stops, 1, op * vis));
       ctx.fillStyle = gr;
       ctx.fill();
+      var sop = Math.min(0.85, op * 1.9);
       var gs = ctx.createLinearGradient(0, 0, w, 0);
-      gs.addColorStop(0, lerpColor(stops, 0, 0.42 * vis));
-      gs.addColorStop(0.5, lerpColor(stops, 0.5, 0.42 * vis));
-      gs.addColorStop(1, lerpColor(stops, 1, 0.42 * vis));
+      gs.addColorStop(0, lerpColor(stops, 0, sop * vis));
+      gs.addColorStop(0.5, lerpColor(stops, 0.5, sop * vis));
+      gs.addColorStop(1, lerpColor(stops, 1, sop * vis));
       ctx.lineWidth = 1.6;
       ctx.strokeStyle = gs;
       ctx.stroke();
@@ -237,7 +241,7 @@
       return;
     }
 
-    ctx.globalAlpha = 0.22 * vis;
+    ctx.globalAlpha = (typeof msg.ide_op === "number" ? msg.ide_op : 0.22) * vis;
     for (var bi = 0; bi < n; bi++) {
       var v = vals[bi];
       if (v <= 0.005) continue;
@@ -266,6 +270,27 @@
     requestAnimationFrame(renderEqFrame);
   }
 
+  function applyIdePrefs(msg) {
+    if (typeof msg.sticker_enabled === "boolean") idePrefs.sticker_enabled = msg.sticker_enabled;
+    if (typeof msg.sticker_size === "number") idePrefs.sticker_size = msg.sticker_size;
+    if (typeof msg.wp_enabled === "boolean") idePrefs.wp_enabled = msg.wp_enabled;
+    var img = document.getElementById("doki-sticker-img");
+    if (img) {
+      img.style.display = idePrefs.sticker_enabled ? "block" : "none";
+      img.style.height = idePrefs.sticker_size + "px";
+    }
+    var st = ensureStyle("doki-ide-prefs-style");
+    var css = "";
+    if (!idePrefs.wp_enabled) {
+      css += "\nbody .monaco-workbench .overflow-guard, body .monaco-workbench .editor-container, body .monaco-workbench .tabs-container, body .monaco-workbench .tab, body .monaco-workbench .monaco-pane-view, body .monaco-workbench .composite.title, body .monaco-workbench .content, body .monaco-workbench .pane-header, body .monaco-workbench [id=\"workbench.parts.editor\"] .split-view-view .editor-container .editor-instance > .monaco-editor .overflow-guard > .monaco-scrollable-element::before { background-image: none !important; }";
+    }
+    if (!idePrefs.sticker_enabled) {
+      css += "\nbody > .monaco-workbench > .monaco-grid-view > .monaco-grid-branch-node > .monaco-split-view2 > .split-view-container::after, body > .monaco-workbench > .monaco-grid-view > .monaco-grid-branch-node > .monaco-split-view2 > .monaco-scrollable-element > .split-view-container::after { content: none !important; display: none !important; }";
+    }
+    st.textContent = css;
+    if (st.parentNode) st.parentNode.appendChild(st);
+  }
+
   function connect() {
     try {
       var ws = new WebSocket("ws://127.0.0.1:47891");
@@ -275,6 +300,8 @@
           var msg = JSON.parse(ev.data);
           if (msg.type === "theme") {
             applyThemeSmooth(msg);
+          } else if (msg.type === "ide_prefs") {
+            applyIdePrefs(msg);
           } else if (msg.type === "eq") {
             latestEq = msg;
             if (!rafRunning) {

@@ -70,6 +70,12 @@ DEFAULT_SETTINGS = {
     "eq_gap": 0.35,
     "wp_enabled": True,
     "codium_doki_sync": True,
+    "ide_eq_enabled": True,
+    "ide_eq_opacity": 0.22,
+    "ide_eq_height": 110,
+    "ide_sticker_enabled": True,
+    "ide_sticker_size": 220,
+    "ide_wp_enabled": True,
     "wp_trans_mode": "random",
     "wp_trans_ms": 1050,
     "use_lyricsplus": True,
@@ -1067,10 +1073,20 @@ def _start_doki_ws_server():
                     _DOKI_WS_CLIENTS.append(conn)
                 if _DOKI_LIVE_CSS:
                     conn.sendall(_ws_encode_text(_DOKI_LIVE_CSS))
+                conn.sendall(_ws_encode_text(_ide_prefs_payload()))
             except Exception:
                 pass
 
     threading.Thread(target=serve, daemon=True).start()
+
+
+def _ide_prefs_payload():
+    return json.dumps({
+        "type": "ide_prefs",
+        "sticker_enabled": bool(APP_SETTINGS.get("ide_sticker_enabled", True)),
+        "sticker_size": int(APP_SETTINGS.get("ide_sticker_size", 220)),
+        "wp_enabled": bool(APP_SETTINGS.get("ide_wp_enabled", True)),
+    })
 
 
 def _hex_to_rgb(hx):
@@ -1285,17 +1301,18 @@ def sync_vscodium_doki_theme(raw_colors, cover_lum=None, trans_mode="fade", tran
     _DOKI_LAST_ID = best["id"]
     _DOKI_RECENT_IDS.append(best["id"])
 
-    try:
-        with open(codium_cfg, "r", encoding="utf-8") as f:
-            cfg = json.load(f)
-        if cfg.get("workbench.colorTheme") != best["id"]:
-            cfg["workbench.colorTheme"] = best["id"]
-            tmp = codium_cfg + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, ensure_ascii=False, indent=4)
-            os.replace(tmp, codium_cfg)
-    except Exception:
-        pass
+    if APP_SETTINGS.get("codium_doki_sync", True):
+        try:
+            with open(codium_cfg, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            if cfg.get("workbench.colorTheme") != best["id"]:
+                cfg["workbench.colorTheme"] = best["id"]
+                tmp = codium_cfg + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(cfg, f, ensure_ascii=False, indent=4)
+                os.replace(tmp, codium_cfg)
+        except Exception:
+            pass
 
     app_dir = ide.get("app_dir")
     css_path = os.path.join(app_dir, "out", "vs", "workbench", "workbench.desktop.main.css") if app_dir else ""
@@ -1846,7 +1863,7 @@ class LyricsBar(Gtk.Window):
         else:
             self.settings_anim = target_set
 
-        tab_map = {"lyrics": 0.0, "eq": 1.0, "wp": 2.0, "style": 3.0}
+        tab_map = {"lyrics": 0.0, "eq": 1.0, "wp": 2.0, "style": 3.0, "ide": 4.0}
         target_tab = tab_map.get(self._settings_tab, 0.0)
         if abs(target_tab - self._tab_anim) > 0.004:
             self._tab_anim += (target_tab - self._tab_anim) * 0.16
@@ -2130,7 +2147,7 @@ class LyricsBar(Gtk.Window):
 
     def _draw_settings_tabs(self, cr, x0, y, inner_w, sa, alpha):
         r_c, g_c, b_c = self.accent_rgb
-        tab_defs = (("lyrics", "Лирика"), ("eq", "Эквалайзер"), ("wp", "Обои"), ("style", "Стиль"))
+        tab_defs = (("lyrics", "Лирика"), ("eq", "Эквалайзер"), ("wp", "Обои"), ("style", "Стиль"), ("ide", _detect_ide_env()["label"]))
         gap = 6.0
         tab_w = (inner_w - gap * (len(tab_defs) - 1)) / len(tab_defs)
         ind_x = x0 + self._tab_anim * (tab_w + gap)
@@ -2280,7 +2297,7 @@ class LyricsBar(Gtk.Window):
         for act, lbl, ax, aw in (
             ("scroll_prev", "◀", bx0, btn_w),
             ("scroll_next", "▶", bx0 + btn_w + gap + strip_w + gap, btn_w),
-            ("rand", "🎲", bx0 + btn_w * 2 + strip_w + gap * 3, act_w),
+            ("rand", "", bx0 + btn_w * 2 + strip_w + gap * 3, act_w),
             ("file", "+", bx0 + btn_w * 2 + strip_w + act_w + gap * 4, act_w),
         ):
             hov_a = self._anim_val(f"hov_wp_{act}", 1.0 if self._hover_key == f"wp_{act}" else 0.0)
@@ -2292,7 +2309,17 @@ class LyricsBar(Gtk.Window):
             cr.set_line_width(1.0)
             self.draw_rounded_rect(cr, ax, ty_cur, aw, th_h, 8.0)
             cr.stroke()
-            self.draw_sub_text(cr, lbl, ax + aw * 0.5, ty_cur + th_h * 0.5, aw - 4.0, 0.90 * tab_alpha, font=self.meta_font_desc, color=(0.96, 0.97, 1.0))
+            if act == "rand":
+                dcx, dcy = ax + aw * 0.5, ty_cur + th_h * 0.5
+                cr.set_source_rgba(0.96, 0.97, 1.0, (0.86 + 0.14 * hov_a) * tab_alpha)
+                cr.set_line_width(1.3)
+                self.draw_rounded_rect(cr, dcx - 6.0, dcy - 6.0, 12.0, 12.0, 2.8)
+                cr.stroke()
+                for dx, dy in ((-2.8, -2.8), (2.8, -2.8), (0.0, 0.0), (-2.8, 2.8), (2.8, 2.8)):
+                    cr.arc(dcx + dx, dcy + dy, 1.15, 0.0, math.pi * 2.0)
+                    cr.fill()
+            else:
+                self.draw_sub_text(cr, lbl, ax + aw * 0.5, ty_cur + th_h * 0.5, aw - 4.0, 0.90 * tab_alpha, font=self.meta_font_desc, color=(0.96, 0.97, 1.0))
             if is_interactive:
                 self._setting_hitboxes.append(("wp_nav", (ax, ty_cur, aw, th_h), act))
 
@@ -2368,7 +2395,19 @@ class LyricsBar(Gtk.Window):
             self._draw_settings_selector(cr, bx0, ty_cur, inner_w, styles, APP_SETTINGS.get("pill_style", "glass"), "pill_style_pos", "pill_style", 6.0, tab_alpha, is_interactive)
             ty_cur += 32.0
             sliders = [("pill_opacity", "Прозрачность", 0.35, 1.0, 0.03, False, lambda v: f"{int(round(v * 100))}%"), ("pill_radius", "Радиус углов", 6, 22, 1, True, lambda v: f"{int(round(v))} px"), ("pill_max_width", "Ширина пилюли", 520, 1280, 20, True, lambda v: f"{int(round(v))} px"), ("pill_y_offset", "Отступ сверху", 0, 60, 1, True, lambda v: f"{int(round(v))} px")]
-            toggles = [("show_mini_wave", "Мини-эквалайзер"), ("codium_doki_sync", f"Тема {_detect_ide_env()['label']}")]
+            toggles = [("show_mini_wave", "Мини-эквалайзер")]
+        elif tab_name == "ide":
+            sliders = [
+                ("ide_eq_opacity", "Прозрачность EQ", 0.05, 0.55, 0.02, False, lambda v: f"{int(round(v * 100))}%"),
+                ("ide_eq_height", "Высота EQ", 40, 220, 5, True, lambda v: f"{int(round(v))} px"),
+                ("ide_sticker_size", "Размер стикера", 100, 320, 10, True, lambda v: f"{int(round(v))} px"),
+            ]
+            toggles = [
+                ("codium_doki_sync", f"Тема {_detect_ide_env()['label']}"),
+                ("ide_eq_enabled", "Эквалайзер в IDE"),
+                ("ide_sticker_enabled", "Стикер"),
+                ("ide_wp_enabled", "Обои в IDE"),
+            ]
         else:
             sliders = [("sync_offset_ms", "Синхронизация", -500, 500, 10, True, lambda v: f"{int(round(v)):+d} мс"), ("progress_smooth", "Плавность", 0.05, 0.35, 0.01, False, lambda v: f"{v:.2f}"), ("word_swell", "Растяжение слов", 0.0, 0.12, 0.005, False, lambda v: f"+{v * 100:.1f}%"), ("glow_intensity", "Свечение", 0.0, 2.0, 0.05, False, lambda v: f"{int(round(v * 100))}%")]
             toggles = [("show_embers", "Точки в паузах"), ("lyrics_on_top", "Поверх окон"), ("use_lyricsplus", "Пословный режим")]
@@ -2405,7 +2444,7 @@ class LyricsBar(Gtk.Window):
 
         self._draw_settings_tabs(cr, x0, y, inner_w, sa, alpha)
         y += 32.0
-        for ti, tname in enumerate(("lyrics", "eq", "wp", "style")):
+        for ti, tname in enumerate(("lyrics", "eq", "wp", "style", "ide")):
             self._draw_settings_tab_body(cr, x0, y, inner_w, tname, max(0.0, 1.0 - abs(self._tab_anim - ti)) * sa * alpha, (ti - self._tab_anim) * 22.0, sa)
 
         y += 4.0 * 28.0 + 32.0 + 4.0 + 38.0
@@ -3210,7 +3249,7 @@ class CavaOverlay(Gtk.Window):
                 if self.current_track_key != track_key:
                     return
                 GLib.idle_add(self.set_target_palette, pastel)
-                if APP_SETTINGS.get("codium_doki_sync", True):
+                if APP_SETTINGS.get("codium_doki_sync", True) or APP_SETTINGS.get("ide_wp_enabled", True) or APP_SETTINGS.get("ide_sticker_enabled", True):
                     t_mode = self.current_persona_mode or APP_SETTINGS.get("wp_trans_mode", "random")
                     t_ms = int(APP_SETTINGS.get("wp_trans_ms", 1050))
                     sync_vscodium_doki_theme(raw, cover_lum=cover_lum, trans_mode=t_mode, trans_ms=t_ms)
@@ -3512,7 +3551,7 @@ class CavaOverlay(Gtk.Window):
         if not self.spotify_playing or not self.current_lyrics:
             self._cur_lyric_key = None
             return False, "", 0.0, ["", ""], ["", "", ""], ""
-        base_lead = 0.02 if getattr(self, "_has_word_lyrics", False) else 0.04
+        base_lead = -0.08
         now_pos = self.pos_sec + (time.monotonic() - self.pos_updated_at) + base_lead + self.auto_sync_offset + (float(APP_SETTINGS.get("sync_offset_ms", 0)) / 1000.0)
         idx = bisect_right(self.current_lyrics_times, now_pos) - 1
 
@@ -3636,25 +3675,27 @@ class CavaOverlay(Gtk.Window):
                 self.lyrics_cache.clear()
                 self.current_track_key = None
                 self.refresh_spotify_state()
+            if _DOKI_WS_CLIENTS:
+                _ws_broadcast(_ide_prefs_payload())
             self.lyrics_bar.queue_draw()
             self.queue_draw()
 
     def _update_auto_sync(self, raw_pos):
         if not self.lyrics_is_synced or not self.current_lyrics:
             return
-        vocal_e = sum(self.values[18:50]) / 32.0
+        vocal_e = max(0.0, (sum(self.values[20:46]) / 26.0) - 0.35 * (sum(self.values[0:10]) / 10.0))
         self._vocal_hist.append((raw_pos, vocal_e))
         if len(self._vocal_hist) < 40:
             self.auto_sync_offset += (self._auto_sync_target - self.auto_sync_offset) * 0.04
             return
 
-        # Check qualifying lyric starts after a pause/gap once [t_i - 0.90, t_i + 0.85] is recorded
+        # Check qualifying lyric starts after real pauses/breaks once [t_i - 0.90, t_i + 0.85] is recorded
         idx_hi = bisect_right(self.current_lyrics_times, raw_pos - 0.85) - 1
         if 0 <= idx_hi < len(self.current_lyrics) and idx_hi not in self._onset_used:
             t_i, txt_i = self.current_lyrics[idx_hi][0], self.current_lyrics[idx_hi][1]
             prev_t = self.current_lyrics[idx_hi - 1][0] if idx_hi > 0 else 0.0
             prev_txt = self.current_lyrics[idx_hi - 1][1] if idx_hi > 0 else ""
-            if txt_i and ((idx_hi == 0 and t_i >= 1.0) or (t_i - prev_t >= 1.0) or not prev_txt):
+            if txt_i and ((idx_hi == 0 and t_i >= 1.5) or (t_i - prev_t >= 4.0) or not prev_txt):
                 self._onset_used.add(idx_hi)
                 hist = [p for p in self._vocal_hist if t_i - 1.10 <= p[0] <= t_i + 1.05]
                 if len(hist) >= 35:
@@ -3674,17 +3715,17 @@ class CavaOverlay(Gtk.Window):
                             curve[b] = max(0.0, e_after - e_before)
                     pk = max(curve)
                     mean_c = sum(curve) / 65.0
-                    if pk > 0.035 and pk > mean_c * 2.4:
+                    if pk > 0.03 and pk > mean_c * 2.5:
                         for b in range(65):
                             self._onset_bins[b] += curve[b] / pk
                         self._onset_good_hits = getattr(self, "_onset_good_hits", 0) + 1
-                        if self._onset_good_hits >= 3:
+                        if self._onset_good_hits >= 1:
                             best_b = max(
                                 range(65),
-                                key=lambda b: self._onset_bins[b] * math.exp(-(((-0.80 + b * 0.025) / 0.35) ** 2)),
+                                key=lambda b: self._onset_bins[b] * math.exp(-(((-0.80 + b * 0.025) / 0.32) ** 2)),
                             )
                             best_delta = -0.80 + best_b * 0.025
-                            self._auto_sync_target = max(-0.25, min(0.25, -best_delta))
+                            self._auto_sync_target = max(-0.45, min(0.04, -best_delta))
 
         self.auto_sync_offset += (self._auto_sync_target - self.auto_sync_offset) * 0.04
 
@@ -3790,6 +3831,7 @@ class CavaOverlay(Gtk.Window):
 
         self._ws_eq_tick = (getattr(self, "_ws_eq_tick", 0) + 1) & 1
         if self._ws_eq_tick == 0 and _DOKI_WS_CLIENTS:
+            ide_eq_vis = round(self.eq_vis_main, 3) if APP_SETTINGS.get("ide_eq_enabled", True) else 0.0
             _ws_broadcast(json.dumps({
                 "type": "eq",
                 "bars": [round(v, 3) for v in self.smooth],
@@ -3797,8 +3839,10 @@ class CavaOverlay(Gtk.Window):
                 "style": APP_SETTINGS.get("eq_style", "bars"),
                 "n": int(APP_SETTINGS.get("eq_bars", BARS)),
                 "h": int(APP_SETTINGS.get("eq_height", EQ_HEIGHT)),
+                "ide_h": int(APP_SETTINGS.get("ide_eq_height", 110)),
+                "ide_op": float(APP_SETTINGS.get("ide_eq_opacity", 0.22)),
                 "gap": float(APP_SETTINGS.get("eq_gap", GAP_RATIO)),
-                "vis": round(self.eq_vis_main, 3),
+                "vis": ide_eq_vis,
             }))
         return True
 
