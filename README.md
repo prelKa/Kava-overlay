@@ -1,24 +1,43 @@
 # Kava-overlay
 
-Оверлей для Spotify на Wayland: синхронная лирика сверху экрана, прозрачный визуализатор Cava, смена обоев под цвета обложки трека и живые Doki-темы для VSCodium / VS Code.
+Набор скриптов для Linux (Wayland), который собирает в одном месте плавающий оверлей с текстами песен из Spotify, прозрачный аудиовизуализатор Cava, смену обоев под обложку трека и живую синхронизацию Doki-тем в VSCodium / VS Code.
 
-Работает только на **Linux (Wayland)** (KDE Plasma, Hyprland, Sway, GNOME). На Windows не поддерживается.
+Проект писался под собственную систему (Bazzite, KDE Plasma 6 Wayland, PipeWire, десктопный Spotify).
 
-## Возможности
-- Текст песен поверх или на рабочем столе (пословные тайминги через SpicyLyrics / LyricsPlus + официальный Spotify API по `sp_dc` + запасной поиск в LRCLIB и автоподстройка по вокалу).
-- Анимация пауз (три точки), плавный прогресс, свечение слов, клик по строкам для перемотки и кнопки управления плеером.
-- Встроенные настройки прямо в пилюле: сдвиг тайминга, плавность, свечение, режимы эквалайзера, обои и стиль.
-- Эквалайзер Cava внизу экрана (столбики, волна, капсулы, точки) с поддержкой нескольких мониторов.
-- Смена обоев под палитру обложки (слайд, зум, фейд, переходы в стиле P3 / P5).
-- Автоматическая смена тёмных Doki-тем, стикеров, обоев и встроенного эквалайзера в **VSCodium** и **VS Code** (`cava-ide-setup`).
+<!-- Демо: вставьте сюда ссылку на видео или GIF -->
+<!-- ![demo](demo.mp4) -->
+
+## Что умеет
+
+- **Оверлей с текстами (`cava-overlay`)**: компактная пилюля сверху экрана, раскрывается по клику (ЛКМ) в карточку со строками, кликом по строке для перемотки, кнопками управления плеером (`Previous`, `Play/Pause`, `Next`) и 4-вкладочными настройками (ПКМ или иконка шестерёнки).
+- **Источники текстов**: пословная разметка (`SpicyLyrics` при наличии ключа, `LyricsPlus`), официальный `color-lyrics` API Spotify (при наличии `sp_dc`), запасной поиск в `LRCLIB` (с масштабированием таймингов для `slowed` / `sped up` / `nightcore`). Есть автоподстройка сдвига по вокальной полосе частот Cava (`±250 мс`).
+- **Визуализатор Cava**: прозрачный эквалайзер внизу экрана (`wave`, `bars`, `capsules`, `dots`), работает с несколькими мониторами. Перехватывает только поток Spotify через отдельный PipeWire null-sink (`cava_spotify_tap`).
+- **Обои (`cava-wallpapers`)**: индексирует локальную папку с обоями и подбирает фон под палитру и яркость обложки текущего трека.
+- **Темы VSCodium / VS Code (`cava-ide-setup` + `doki-live.js`)**: автоматически определяет установленную IDE (VSCodium или VS Code), подбирает тёмную тему из `unthrottled.doki-theme` под цвета обложки и плавно обновляет обои, стикер и встроенный эквалайзер без перезапуска редактора через локальный WebSocket (`127.0.0.1:47891`).
 
 ## Зависимости
-- Fedora / Bazzite: `sudo dnf install cava python3-gobject gtk-layer-shell pulseaudio-utils`
-- Arch: `sudo pacman -S cava python3-gobject gtk-layer-shell libpulse`
-- Ubuntu / Debian: `sudo apt install cava python3-gi gir1.2-gtklayershell-0.1 pulseaudio-utils`
-- Для обоев: `plasma-apply-wallpaperimage` (KDE), `swww` (Hyprland/Sway) или `gsettings` (GNOME).
+
+Для работы нужны: `python3`, `cava`, `pactl`, `pw-link`, `PyGObject` (`Gtk 3.0`, `Pango`, `cairo`) и `gtk-layer-shell`.
+
+### Fedora (обычная)
+
+```bash
+sudo dnf install cava python3-gobject gtk-layer-shell pulseaudio-utils pipewire-utils
+```
+
+### Bazzite (атомарный образ Fedora)
+
+В Bazzite системный раздел только для чтения, поэтому пакеты для системного `python3` нужно наслоить через `rpm-ostree` и перезагрузиться:
+
+```bash
+rpm-ostree install cava python3-gobject gtk-layer-shell pulseaudio-utils pipewire-utils
+systemctl reboot
+```
+
+*(В `install.sh` также указана команда для Arch Linux, но основная проверка и разработка велись на Bazzite + KDE Plasma 6 Wayland.)*
 
 ## Установка
+
 ```bash
 git clone https://github.com/prelKa/Kava-overlay.git
 cd Kava-overlay
@@ -26,12 +45,58 @@ chmod +x install.sh
 ./install.sh
 ```
 
-## Использование
-- ЛКМ по пилюле — раскрыть / свернуть текст.
-- ПКМ по пилюле (или иконка `⚙`) — настройки.
-- Добавить обои:
-  ```bash
-  cava-wallpapers add ~/Downloads/wallpapers/
-  cava-wallpapers index
-  cava-wallpapers list
-  ```
+Скрипт копирует исполняемые файлы в `~/.local/bin/`, конфиг `cava.conf` и `doki-live.js` в `~/.config/cava-overlay/`, включает `systemd --user` сервис `cava-overlay.service`, индексирует обои и пробует пропатчить VSCodium / VS Code.
+
+Если VSCodium или VS Code установлен в системный каталог (например, `/usr/share/code` или `/usr/share/vscodium`), для патча `workbench.html` и `product.json` понадобятся права root:
+
+```bash
+sudo ~/.local/bin/cava-ide-setup
+```
+
+После установки перезапустите VSCodium / VS Code.
+
+## Авторизация Spotify через `sp_dc` (опционально)
+
+Без токена оверлей работает через `LyricsPlus` и `LRCLIB`. Если нужны официальные синхронизированные тексты самого Spotify, можно добавить cookie `sp_dc` из браузера:
+
+1. Откройте `https://open.spotify.com` и войдите в аккаунт.
+2. В DevTools (`F12`) откройте `Application -> Cookies -> https://open.spotify.com` (в Firefox: `Storage -> Cookies`) и скопируйте значение `sp_dc`.
+3. Создайте файл `~/.config/cava-overlay/secrets.json` с правами только на чтение владельцем:
+
+```bash
+mkdir -p ~/.config/cava-overlay
+cat > ~/.config/cava-overlay/secrets.json << 'EOF'
+{
+  "sp_dc": "ВАШ_SP_DC_ТОКЕН"
+}
+EOF
+chmod 600 ~/.config/cava-overlay/secrets.json
+```
+
+4. Перезапустите сервис:
+
+```bash
+systemctl --user restart cava-overlay.service
+```
+
+**Предупреждение о безопасности:** `sp_dc` — это активная сессионная cookie вашего аккаунта Spotify. Не публикуйте `secrets.json`, не добавляйте его в Git и не передавайте третьим лицам (файл уже исключён в `.gitignore`).
+
+## Управление и обои
+
+- ЛКМ по пилюле — раскрыть или свернуть карточку текста.
+- ПКМ по пилюле (или иконка шестерёнки) — настройки.
+- Управление локальными обоями:
+
+```bash
+cava-wallpapers add ~/Downloads/wallpapers/
+cava-wallpapers index
+cava-wallpapers list
+```
+
+## Известные ограничения
+
+- **Только Wayland с `wlr-layer-shell`**: проверялось на KDE Plasma 6 (Wayland). Смена обоев поддерживается через `plasma-apply-wallpaperimage` (KDE) и `swww`; для `gsettings` (GNOME) поддержка только в части смены обоев, а сам layer-shell оверлей в GNOME без стороннего протокола позиционироваться не будет. На X11 и Windows не работает.
+- **Патч IDE**: `cava-ide-setup` модифицирует `workbench.html` и контрольные суммы в `product.json` (с сохранением `.bak` и `.copy`). После обновления VSCodium / VS Code патч нужно применить заново.
+- **Построчные тексты Spotify**: официальный API Spotify отдаёт только построчные тайминги (`LINE_SYNCED`), а `sp_dc` со временем истекает и требует обновления в `secrets.json`.
+- **Автоподстройка синхронизации**: опирается на 3 уверенных вступления вокала после пауз; в треках без пауз или со специфической разметкой может потребоваться ручной сдвиг ползунком в настройках.
+- **Перезапуск `plasmashell`**: после рестарта панели KDE верхняя панель может перекрыть слой оверлея — помогает `systemctl --user restart cava-overlay.service`.
