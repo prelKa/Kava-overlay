@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+SCRIPT_TAG = '<script src="./doki-live.js"></script>'
+LIVE_JS_CANDIDATES = [
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "doki-live.js"),
+    os.path.expanduser("~/.config/cava-overlay/doki-live.js"),
+    os.path.expanduser("~/Applications/VSCodium/resources/app/out/vs/code/electron-browser/workbench/doki-live.js"),
+]
+
+TARGETS = [
+    {
+        "kind": "codium",
+        "label": "VSCodium",
+        "bins": ["codium", "vscodium", os.path.expanduser("~/Applications/VSCodium/bin/codium")],
+        "app_dirs": [
+            os.path.expanduser("~/Applications/VSCodium/resources/app"),
+            "/usr/share/vscodium/resources/app",
+            "/opt/vscodium-bin/resources/app",
+            "/usr/lib/vscodium/resources/app",
+            "/usr/share/codium/resources/app",
+        ],
+    },
+    {
+        "kind": "code",
+        "label": "VS Code",
+        "bins": ["code"],
+        "app_dirs": [
+            "/usr/share/code/resources/app",
+            "/opt/visual-studio-code/resources/app",
+            os.path.expanduser("~/Applications/VSCode/resources/app"),
+            "/usr/lib/code/resources/app",
+        ],
+    },
+]
+
+
+def find_ide(prefer=None):
+    for t in TARGETS:
+        if prefer and t["kind"] != prefer:
+            continue
+        app_dir = next((d for d in t["app_dirs"] if os.path.exists(os.path.join(d, "product.json"))), None)
+        if not app_dir:
+            continue
+        bin_path = next((shutil.which(b) or (b if os.path.exists(b) else None) for b in t["bins"]), None)
+        return t, app_dir, bin_path
+    return None, None, None
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Install cava-overlay Doki live theme bridge for VSCodium / VS Code")
+    ap.add_argument("--ide", choices=["codium", "code"], help="Force specific IDE (auto-detected if omitted)")
+    ap.add_argument("--check", action="store_true", help="Only detect IDE and check status without modifying files")
+    ap.add_argument("--skip-ext", action="store_true", help="Skip installing unthrottled.doki-theme extension")
+    args = ap.parse_args()
+
+    target, app_dir, bin_path = find_ide(args.ide)
+    if not target:
+        print("Не найден ни VSCodium, ни VS Code в стандартных путях.", file=sys.stderr)
+        sys.exit(1)
+
+    wb_dir = os.path.join(app_dir, "out", "vs", "code", "electron-browser", "workbench")
+    wb_html = os.path.join(wb_dir, "workbench.html")
+    live_js_dst = os.path.join(wb_dir, "doki-live.js")
+    css_path = os.path.join(app_dir, "out", "vs", "workbench", "workbench.desktop.main.css")
+    copy_path = css_path + ".copy"
+    prod_path = os.path.join(app_dir, "product.json")
+
+    print(f"Обнаружен: {target['label']}")
+    print(f"  app_dir: {app_dir}")
+    print(f"  cli:     {bin_path or 'не найден'}")
+    print(f"  html:    {wb_html} ({'OK' if os.path.exists(wb_html) else 'НЕТ'})")
+    print(f"  live.js: {'установлен' if os.path.exists(live_js_dst) else 'не установлен'}")
+    if args.check:
+        return
+
+    if not os.access(wb_dir, os.W_OK):
+        print(f"Нет прав на запись в {wb_dir}. Запусти с sudo: sudo {sys.argv[0]}", file=sys.stderr)
+        sys.exit(1)
+
+    if not args.skip_ext and bin_path:
+        print(f"Устанавливаю расширение unthrottled.doki-theme в {target['label']}...")
+        subprocess.run([bin_path, "--install-extension", "unthrottled.doki-theme"], check=False)
+
+    if os.path.exists(css_path) and not os.path.exists(copy_path):
+        shutil.copy2(css_path, copy_path)
+        print(f"Создана резервная копия CSS: {copy_path}")
+
+    live_js_src = next((p for p in LIVE_JS_CANDIDATES if os.path.exists(p)), None)
+    if live_js_src and os.path.abspath(live_js_src) != os.path.abspath(live_js_dst):
+        shutil.copy2(live_js_src, live_js_dst)
+        print(f"Скопирован doki-live.js -> {live_js_dst}")
+
+    html = open(wb_html, "r", encoding="utf-8").read()
+    if SCRIPT_TAG not in html:
+        shutil.copy2(wb_html, wb_html + ".bak")
+        if "</html>" in html:
+            html = html.replace("</html>", f"\t{SCRIPT_TAG}\n</html>", 1)
+        else:
+            html += f"\n{SCRIPT_TAG}\n"
+        open(wb_html, "w", encoding="utf-8").write(html)
+        print(f"Подключён {SCRIPT_TAG} в {wb_html}")
+
+    if os.path.exists(prod_path):
+        pd = json.load(open(prod_path, "r", encoding="utf-8"))
+        cs = pd.get("checksums")
+        if isinstance(cs, dict):
+            key = "vs/code/electron-browser/workbench/workbench.html"
+            if key in cs:
+                cs[key] = base64.b64encode(hashlib.sha256(html.encode("utf-8")).digest()).decode("ascii").rstrip("=")
+                tmp = prod_path + ".tmp"
+                json.dump(pd, open(tmp, "w", encoding="utf-8"), indent=2)
+                os.replace(tmp, prod_path)
+                print("Обновлена контрольная сумма workbench.html в product.json")
+
+    print(f"Готово! Перезапусти {target['label']}.")
+
+
+if __name__ == "__main__":
+    main()

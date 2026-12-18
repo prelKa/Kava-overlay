@@ -1,0 +1,4047 @@
+#!/usr/bin/env python3
+"""Spotify Wayland visualizer, wallpaper matcher, and synced lyrics pill."""
+
+from bisect import bisect_right
+from collections import Counter, deque
+import colorsys
+import hashlib
+import hmac
+from http.server import HTTPServer, BaseHTTPRequestHandler
+import json
+import math
+import os
+import random
+import re
+import select
+import shutil
+import signal
+import socketserver
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("Gio", "2.0")
+gi.require_version("Pango", "1.0")
+gi.require_version("PangoCairo", "1.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, GtkLayerShell, Pango, PangoCairo  # noqa: E402
+
+BARS = 72
+EQ_HEIGHT = 220
+GAP_RATIO = 0.35
+TRANSITION_MS = 1050.0
+CAVA_CONF = os.path.expanduser("~/.config/cava-overlay/cava.conf")
+SPICY_KEY_PATH = os.path.expanduser("~/.config/cava-overlay/spicy.key")
+SECRETS_PATH = os.path.expanduser("~/.config/cava-overlay/secrets.json")
+SETTINGS_PATH = os.path.expanduser("~/.config/cava-overlay/settings.json")
+
+DEFAULT_SETTINGS = {
+    "sync_offset_ms": 0,
+    "progress_smooth": 0.12,
+    "line_anim_speed": 0.038,
+    "word_swell": 0.06,
+    "glow_intensity": 1.0,
+    "show_embers": True,
+    "embers_speed": 2.5,
+    "show_lyrics_pill": True,
+    "show_bottom_cava": True,
+    "show_secondary_cava": True,
+    "lyrics_on_top": False,
+    "show_mini_wave": True,
+    "pill_max_width": 920,
+    "pill_y_offset": 6,
+    "pill_style": "glass",
+    "pill_opacity": 0.78,
+    "pill_radius": 12,
+    "eq_style": "bars",
+    "eq_bars": 72,
+    "eq_height": 220,
+    "eq_smooth": 0.22,
+    "eq_gap": 0.35,
+    "wp_enabled": True,
+    "codium_doki_sync": True,
+    "wp_trans_mode": "random",
+    "wp_trans_ms": 1050,
+    "use_lyricsplus": True,
+    "use_lrclib": True,
+    "clear_cache_ts": 0,
+}
+
+
+def load_settings():
+    cfg = dict(DEFAULT_SETTINGS)
+    try:
+        with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            cfg.update(data)
+    except Exception:
+        pass
+    return cfg
+
+
+def save_settings(cfg):
+    try:
+        d = os.path.dirname(SETTINGS_PATH)
+        os.makedirs(d, exist_ok=True)
+        tmp = SETTINGS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, SETTINGS_PATH)
+    except Exception:
+        pass
+
+
+APP_SETTINGS = load_settings()
+def _detect_wallpaper_dir():
+    for cand in ("~/Изображения/Wallpapers", "~/Pictures/Wallpapers"):
+        p = os.path.expanduser(cand)
+        if os.path.isdir(p):
+            return p
+    try:
+        out = subprocess.check_output(["xdg-user-dir", "PICTURES"], text=True, timeout=1).strip()
+        if out:
+            return os.path.join(out, "Wallpapers")
+    except Exception:
+        pass
+    return os.path.expanduser("~/Pictures/Wallpapers")
+
+
+WALLPAPER_DIR = _detect_wallpaper_dir()
+WALLPAPER_INDEX = os.path.join(WALLPAPER_DIR, "index.json")
+SPOTIFY_BUS = "org.mpris.MediaPlayer2.spotify"
+MPRIS_PATH = "/org/mpris/MediaPlayer2"
+MPRIS_PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
+
+DEFAULT_STOPS = [
+    (0.58, 0.88, 0.92),
+    (0.74, 0.70, 0.96),
+    (0.96, 0.70, 0.82),
+]
+
+LRC_LINE_RE = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\](.*)")
+CLEAN_TITLE_RE = re.compile(r"\s*[\(\[].*?[\)\]]|\s*-\s*(remaster|slowed|reverb|live|edit|mix).*$", re.I)
+
+
+def to_pastel(rgb):
+    h, s, v = colorsys.rgb_to_hsv(*rgb)
+    if s > 0.10:
+        s = min(0.85, s * 0.80 + 0.04)
+        v = max(0.58, min(0.95, v * 0.74 + 0.24))
+    else:
+        v = max(0.45, min(0.88, v * 0.80 + 0.14))
+    return colorsys.hsv_to_rgb(h, s, v)
+
+
+def ease_in_out_cubic(t):
+    if t < 0.5:
+        return 4.0 * t * t * t
+    return 1.0 - pow(-2.0 * t + 2.0, 3) / 2.0
+
+
+def ease_out_expo(t):
+    return 1.0 if t >= 1.0 else 1.0 - pow(2.0, -9.0 * t)
+
+
+WORD_TAG_RE = re.compile(r"<(\d+):(\d+(?:\.\d+)?)>")
+
+
+VOWEL_GROUP_RE = re.compile(r"[aeiouyаеёиоуыэюя]+", re.I)
+
+
+def _count_syllables(word):
+    syl = len(VOWEL_GROUP_RE.findall(word))
+    if syl > 0:
+        return syl
+    alnum = re.sub(r"[^\wа-яА-ЯёЁ]", "", word)
+    return 0.45 if len(alnum) <= 2 else max(1.0, len(alnum) * 0.35)
+
+
+def _build_word_weights(text):
+    """Assign natural vocal duration weights to words/tokens using syllable counts and pauses."""
+    tokens = re.findall(r"\S+\s*", text)
+    if not tokens:
+        return []
+    weights = []
+    for tok in tokens:
+        stripped = tok.strip()
+        syl = _count_syllables(stripped)
+        chars = len(re.sub(r"[^\wа-яА-ЯёЁ]", "", stripped))
+        pause = 0.0
+        if stripped.endswith((",", ";", ":")):
+            pause = 0.85
+        elif stripped.endswith((".", "!", "?", "—", "-")):
+            pause = 1.35
+        weights.append((tok, syl + chars * 0.12 + 0.35 + pause))
+    return weights
+
+
+BG_PAREN_RE = re.compile(r"^(.{4,}?)\s*\(([^()]{2,90})\)\s*$")
+INST_ONLY_RE = re.compile(r"^[•·.…♪🎵🎶\s\-–—~]+$")
+
+
+def _split_bg_vocal(text):
+    m = BG_PAREN_RE.match(text)
+    if m:
+        return m.group(1).strip(), f"({m.group(2).strip()})"
+    return text, ""
+
+
+def parse_lrc(lrc_text):
+    raw_entries = []
+    for raw_line in lrc_text.splitlines():
+        m = LRC_LINE_RE.match(raw_line.strip())
+        if not m:
+            continue
+        mins = int(m.group(1))
+        secs = float(m.group(2))
+        line_t = mins * 60.0 + secs
+        raw_body = m.group(3).strip()
+
+        # Support Enhanced LRC when available
+        tags = list(WORD_TAG_RE.finditer(raw_body))
+        if tags:
+            words = []
+            for idx_t, tm in enumerate(tags):
+                wm = int(tm.group(1))
+                ws = float(tm.group(2))
+                wt = wm * 60.0 + ws
+                start_pos = tm.end()
+                end_pos = tags[idx_t + 1].start() if idx_t + 1 < len(tags) else len(raw_body)
+                wtxt = raw_body[start_pos:end_pos]
+                if wtxt:
+                    words.append((wt, wtxt))
+            clean_text = WORD_TAG_RE.sub("", raw_body).strip()
+            main_txt, bg_txt = _split_bg_vocal(clean_text)
+            if INST_ONLY_RE.match(main_txt):
+                main_txt, bg_txt = "", ""
+            raw_entries.append((line_t, main_txt, words, bg_txt))
+        else:
+            main_txt, bg_txt = _split_bg_vocal(raw_body)
+            if INST_ONLY_RE.match(main_txt):
+                main_txt, bg_txt = "", ""
+            raw_entries.append((line_t, main_txt, None, bg_txt))
+    raw_entries.sort(key=lambda x: x[0])
+
+    # Merge truly simultaneous background vocal lines
+    entries = []
+    for item in raw_entries:
+        t, txt, words, bg = item
+        if entries and txt and not entries[-1][3] and abs(t - entries[-1][0]) <= 0.08 and entries[-1][1]:
+            pt, ptxt, pwords, _ = entries[-1]
+            entries[-1] = (pt, ptxt, pwords, txt)
+        else:
+            entries.append((t, txt, words, bg))
+    return entries
+
+
+def _plain_to_entries(plain_text, duration_s):
+    """Distribute unsynced plainLyrics across track duration using line/stanza weights."""
+    raw_lines = [l.strip() for l in plain_text.splitlines()]
+    lines = [l for l in raw_lines if l]
+    if not lines:
+        return []
+    dur = float(duration_s) if duration_s and duration_s > 15 else max(30.0, len(lines) * 3.2)
+    intro = min(10.0, dur * 0.06)
+    span = max(12.0, dur * 0.92 - intro)
+    weights = [max(4.0, len(l) + 6.0) for l in lines]
+    total_w = sum(weights)
+    entries = []
+    acc = 0.0
+    for l, w in zip(lines, weights):
+        t = intro + (acc / total_w) * span
+        main_txt, bg_txt = _split_bg_vocal(l)
+        entries.append((t, main_txt, None, bg_txt))
+        acc += w
+    return entries
+
+
+_RU_TRANSLIT = str.maketrans({
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+    "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
+    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+})
+
+
+def _norm_text(s):
+    return re.sub(r"[^a-z0-9а-яё]+", "", s.lower())
+
+
+def _norm_lat(s):
+    return re.sub(r"[^a-z0-9]+", "", s.lower().translate(_RU_TRANSLIT))
+
+
+def _text_matches(target, candidate, min_sub=4):
+    t_n, c_n = _norm_text(target), _norm_text(candidate)
+    if not t_n or not c_n:
+        return False
+    if t_n == c_n or (len(t_n) >= min_sub and (t_n in c_n or c_n in t_n)):
+        return True
+    t_l, c_l = _norm_lat(target), _norm_lat(candidate)
+    return bool(t_l and c_l) and (t_l == c_l or (len(t_l) >= min_sub and (t_l in c_l or c_l in t_l)))
+
+
+def _artist_matches(artist, item_artist):
+    if _text_matches(artist, item_artist, min_sub=3):
+        return True
+    parts = [p.strip() for p in re.split(r"[,&/]|\b(?:feat\.?|ft\.?|x)\b", artist, flags=re.I) if p.strip()]
+    return any(_text_matches(p, item_artist, min_sub=3) for p in parts)
+
+
+def _pick_lrclib_match(results, artist, clean_title, album, duration_s, max_dur_diff=8, allow_unique_dur=False):
+    plain_fb = None
+    unique_candidates = []
+    title_norm = _norm_text(clean_title)
+    for item in results:
+        item_artist = item.get("artistName") or ""
+        item_title_raw = CLEAN_TITLE_RE.sub("", item.get("trackName") or "").strip()
+        item_album = item.get("albumName") or ""
+        item_dur = item.get("duration") or 0
+
+        title_ok = _text_matches(clean_title, item_title_raw, min_sub=4)
+        dur_ok = (duration_s == 0) or (abs(item_dur - duration_s) <= max_dur_diff)
+        if not (title_ok and dur_ok):
+            continue
+
+        artist_ok = _artist_matches(artist, item_artist)
+        if artist_ok:
+            if item.get("syncedLyrics"):
+                return item["syncedLyrics"], None
+            if not plain_fb and item.get("plainLyrics"):
+                plain_fb = item["plainLyrics"]
+        elif allow_unique_dur and duration_s > 0 and item.get("syncedLyrics"):
+            if _norm_text(item_title_raw) == title_norm and abs(item_dur - duration_s) <= 3:
+                unique_candidates.append(item)
+
+    if allow_unique_dur and unique_candidates:
+        distinct_artists = {_norm_lat(c.get("artistName") or "") for c in unique_candidates}
+        if len(distinct_artists) == 1:
+            return unique_candidates[0]["syncedLyrics"], None
+    return None, plain_fb
+
+
+def _get_spicy_api_key():
+    key = os.environ.get("SPICY_LYRICS_API_KEY", "").strip()
+    if key:
+        return key
+    try:
+        with open(SPICY_KEY_PATH, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+def _extract_spotify_id(track_id):
+    if not track_id:
+        return ""
+    m = re.search(r"([A-Za-z0-9]{22})$", str(track_id))
+    return m.group(1) if m else ""
+
+
+_SP_TOKEN_CACHE = {"token": "", "exp": 0.0, "sp_dc": ""}
+
+
+def _get_spotify_sp_dc():
+    val = os.environ.get("SPOTIFY_SP_DC", "").strip()
+    if val:
+        return val
+    try:
+        with open(SECRETS_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return str(data.get("sp_dc") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+_SP_TOTP_CACHE = {"ver": None, "secret": None, "fetched_at": 0.0}
+
+
+def _gen_spotify_totp(secret_bytes, ts):
+    counter = int(ts // 30)
+    msg = struct.pack(">Q", counter)
+    h = hmac.new(secret_bytes, msg, hashlib.sha1).digest()
+    off = h[-1] & 0x0F
+    code = (struct.unpack(">I", h[off:off + 4])[0] & 0x7FFFFFFF) % 1000000
+    return f"{code:06d}"
+
+
+def _get_spotify_totp_secret():
+    now = time.time()
+    if _SP_TOTP_CACHE["secret"] and (now - _SP_TOTP_CACHE["fetched_at"] < 21600):
+        return _SP_TOTP_CACHE["ver"], _SP_TOTP_CACHE["secret"]
+    try:
+        req = urllib.request.Request(
+            "https://code.thetadev.de/ThetaDev/spotify-secrets/raw/branch/main/secrets/secretBytes.json",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            secrets = json.load(resp)
+        latest = secrets[-1]
+        ver = latest["version"]
+        raw_bytes = latest["secret"]
+        transformed = bytes([b ^ ((i % 33) + 9) for i, b in enumerate(raw_bytes)])
+        joined = "".join(str(x) for x in transformed).encode("ascii")
+        _SP_TOTP_CACHE["ver"] = ver
+        _SP_TOTP_CACHE["secret"] = joined
+        _SP_TOTP_CACHE["fetched_at"] = now
+        return ver, joined
+    except Exception:
+        return _SP_TOTP_CACHE["ver"], _SP_TOTP_CACHE["secret"]
+
+
+def _get_spotify_access_token():
+    sp_dc = _get_spotify_sp_dc()
+    if not sp_dc:
+        return ""
+    now = time.time()
+    if _SP_TOKEN_CACHE["token"] and _SP_TOKEN_CACHE["sp_dc"] == sp_dc and now < _SP_TOKEN_CACHE["exp"] - 60:
+        return _SP_TOKEN_CACHE["token"]
+    try:
+        ver, secret = _get_spotify_totp_secret()
+        if not ver or not secret:
+            return ""
+        ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        with urllib.request.urlopen(urllib.request.Request("https://open.spotify.com/api/server-time", headers={"User-Agent": ua}), timeout=5) as r:
+            st = json.load(r)["serverTime"]
+        ct = int(time.time())
+        code_c = _gen_spotify_totp(secret, ct)
+        code_s = _gen_spotify_totp(secret, st)
+        url = f"https://open.spotify.com/api/token?reason=init&productType=web-player&totp={code_c}&totpServer={code_s}&totpVer={ver}"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Cookie": f"sp_dc={sp_dc}",
+                "App-Platform": "WebPlayer",
+                "User-Agent": ua,
+            },
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.load(resp)
+        tok = str(data.get("accessToken") or "").strip()
+        exp_ms = float(data.get("accessTokenExpirationTimestampMs") or 0)
+        if tok and not data.get("isAnonymous", False):
+            _SP_TOKEN_CACHE["token"] = tok
+            _SP_TOKEN_CACHE["exp"] = exp_ms / 1000.0 if exp_ms > 0 else (now + 1800.0)
+            _SP_TOKEN_CACHE["sp_dc"] = sp_dc
+            return tok
+    except Exception:
+        pass
+    return ""
+
+
+def fetch_spotify_official_lyrics(track_id):
+    sp_id = _extract_spotify_id(track_id)
+    if not sp_id:
+        return None
+    tok = _get_spotify_access_token()
+    if not tok:
+        return None
+    try:
+        url = f"https://spclient.wg.spotify.com/color-lyrics/v2/track/{sp_id}?format=json&vocalRemoval=false&market=from_token"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {tok}",
+                "App-Platform": "WebPlayer",
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            payload = json.load(resp)
+        lyr = payload.get("lyrics") or {}
+        sync_type = lyr.get("syncType")
+        lines = lyr.get("lines") or []
+        if not lines:
+            return None
+        if sync_type == "LINE_SYNCED":
+            entries = []
+            for item in lines:
+                st = float(item.get("startTimeMs") or 0.0) / 1000.0
+                txt = (item.get("words") or "").strip()
+                main_txt, bg_txt = _split_bg_vocal(txt)
+                if INST_ONLY_RE.match(main_txt):
+                    main_txt, bg_txt = "", ""
+                entries.append((st, main_txt, None, bg_txt))
+            if entries:
+                entries.sort(key=lambda x: x[0])
+                return entries, True
+        elif sync_type == "UNSYNCED":
+            plain = "\n".join((item.get("words") or "").strip() for item in lines if (item.get("words") or "").strip())
+            if plain:
+                return plain, False
+    except Exception:
+        pass
+    return None
+
+
+def fetch_spicy_lyrics(track_id):
+    sp_id = _extract_spotify_id(track_id)
+    api_key = _get_spicy_api_key()
+    if not sp_id or not api_key:
+        return None
+    try:
+        url = f"https://api.spicylyrics.org/v1/lyrics/{sp_id}"
+        req = urllib.request.Request(
+            url,
+            headers={"Authorization": f"Bearer {api_key}", "User-Agent": "cava-overlay/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            payload = json.load(resp)
+        body = payload.get("Body") or payload
+        ltype = body.get("Type")
+        content = body.get("Content") or []
+        entries = []
+        for line in content:
+            if line.get("Type") not in ("Line", None):
+                continue
+            st = float(line.get("StartTime") or 0.0)
+            syls = line.get("Syllables") or line.get("Words") or []
+            if ltype == "Syllable" and syls:
+                words = []
+                parts = []
+                for s in syls:
+                    wtxt = s.get("Text") or ""
+                    wst = float(s.get("StartTime") or st)
+                    wend = float(s.get("EndTime") or wst + 0.2)
+                    if not s.get("IsPartOfWord", False) and parts:
+                        parts.append(" ")
+                        words.append((wst, wst, " "))
+                    parts.append(wtxt)
+                    words.append((wst, wend, wtxt))
+                full_txt = "".join(parts).strip()
+                main_txt, bg_txt = _split_bg_vocal(full_txt)
+                if INST_ONLY_RE.match(main_txt):
+                    main_txt, bg_txt = "", ""
+                entries.append((st, main_txt, words if main_txt else None, bg_txt))
+            else:
+                txt = (line.get("Text") or "").strip()
+                main_txt, bg_txt = _split_bg_vocal(txt)
+                if INST_ONLY_RE.match(main_txt):
+                    main_txt, bg_txt = "", ""
+                entries.append((st, main_txt, None, bg_txt))
+        if entries:
+            entries.sort(key=lambda x: x[0])
+            return entries, (ltype != "Static")
+    except Exception:
+        pass
+    return None
+
+
+VARIANT_TAG_RE = re.compile(r"\b(mixed|remix|live|acoustic|sped\s*up|slowed|reverb|nightcore|edit|instrumental|karaoke)\b", re.I)
+
+
+def fetch_lyricsplus(artist, title, album, duration_s, require_word=False):
+    clean_title = CLEAN_TITLE_RE.sub("", title).strip() or title
+    data = None
+    for q_title in ([title] + ([clean_title] if clean_title != title else [])):
+        try:
+            url = (
+                f"https://lyricsplus.binimum.org/v2/lyrics/get"
+                f"?title={urllib.parse.quote(q_title)}"
+                f"&artist={urllib.parse.quote(artist)}"
+                f"&album={urllib.parse.quote(album or '')}"
+                f"&duration={int(duration_s or 0)}"
+            )
+            req = urllib.request.Request(url, headers={"User-Agent": "cava-overlay/1.0"})
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                data = json.load(resp)
+            if data and data.get("lyrics"):
+                break
+        except Exception:
+            data = None
+    if not data:
+        return None, False
+
+    meta = data.get("metadata") or {}
+    meta_artist = (meta.get("artist") or "").strip().lower()
+    req_artist = (artist or "").strip().lower()
+    if req_artist and meta_artist:
+        a_req = re.sub(r"[^a-zа-яё0-9]+", "", req_artist)
+        a_got = re.sub(r"[^a-zа-яё0-9]+", "", meta_artist)
+        if a_req and a_got and (a_req not in a_got and a_got not in a_req):
+            return None, False
+    meta_title = meta.get("title") or ""
+    # Reject mismatched variants when Spotify title doesn't have them
+    req_variants = {v.lower() for v in VARIANT_TAG_RE.findall(title)}
+    got_variants = {v.lower() for v in VARIANT_TAG_RE.findall(meta_title)}
+    if got_variants - req_variants:
+        return None, False
+    meta_dur = meta.get("duration")
+    if duration_s and meta_dur and abs(float(meta_dur) - float(duration_s)) > 10:
+        return None, False
+
+    ltype = data.get("type")
+    if ltype not in ("Word", "Line"):
+        return None, False
+    if require_word and ltype != "Word":
+        return None, False
+
+    raw_lines = data.get("lyrics") or []
+    parsed = []
+    for item in raw_lines:
+        st = (item.get("time") or 0) / 1000.0
+        dur = (item.get("duration") or 0) / 1000.0
+        syls = item.get("syllabus") or []
+        words = None
+        if ltype == "Word" and syls:
+            words = []
+            for s in syls:
+                wtxt = s.get("text") or ""
+                if not wtxt:
+                    continue
+                wt = (s.get("time") or 0) / 1000.0
+                wd = max(40, s.get("duration") or 0) / 1000.0
+                words.append((wt, wt + wd, wtxt))
+            full_txt = (item.get("text") or "".join(w[2] for w in words)).strip()
+        else:
+            full_txt = (item.get("text") or "").strip()
+
+        main_txt, bg_txt = _split_bg_vocal(full_txt)
+        if INST_ONLY_RE.match(main_txt):
+            main_txt, bg_txt = "", ""
+        bg_words = None
+        if words and bg_txt and main_txt:
+            trimmed = []
+            rem_words = []
+            acc_len = 0
+            target_len = len(main_txt)
+            for wt, wend, wtxt in words:
+                if acc_len < target_len:
+                    trimmed.append((wt, wend, wtxt))
+                    acc_len += len(wtxt)
+                else:
+                    rem_words.append((wt, wend, wtxt))
+            words = trimmed
+            bg_words = rem_words if rem_words else None
+            if words:
+                dur = max(0.3, words[-1][1] - st)
+        if words and len(words) >= 2 and (words[1][0] - words[0][0]) > 3.5 and (words[0][1] - words[0][0]) > 3.5:
+            lead_dur = min(0.85, max(0.35, len(words[0][2].strip()) * 0.18 + 0.25))
+            new_w0_start = max(words[0][0], words[1][0] - lead_dur)
+            words[0] = (new_w0_start, min(words[0][1], words[1][0]), words[0][2])
+            st = new_w0_start
+            dur = max(0.3, words[-1][1] - st)
+        parsed.append((st, dur, main_txt, words if main_txt else None, bg_txt, bg_words))
+
+    if not parsed:
+        return None, False
+
+    parsed.sort(key=lambda x: x[0])
+    entries = []
+    for i, (st, dur, main_txt, words, bg_txt, bg_words) in enumerate(parsed):
+        entries.append((st, main_txt, words, bg_txt, bg_words))
+        if main_txt and dur > 0 and i + 1 < len(parsed):
+            line_end = st + dur
+            next_st = parsed[i + 1][0]
+            if next_st - line_end >= 3.6:
+                entries.append((line_end + 0.15, "", None, "", None))
+    def _scale_entries(entries, factor):
+        if abs(factor - 1.0) <= 0.04:
+            return entries
+        out = []
+        for item in entries:
+            st, txt, words, bg_txt = item[:4]
+            bg_words = item[4] if len(item) > 4 else None
+            nw = [(wt * factor, wend * factor, wtxt) for wt, wend, wtxt in words] if words else None
+            nbw = [(wt * factor, wend * factor, wtxt) for wt, wend, wtxt in bg_words] if bg_words else None
+            out.append((st * factor, txt, nw, bg_txt, nbw))
+        return out
+
+    if got_variants == set() and req_variants & {"slowed", "sped up", "nightcore"} and duration_s and meta_dur and float(meta_dur) > 10:
+        t_scale = float(duration_s) / float(meta_dur)
+        if 0.65 <= t_scale <= 1.45:
+            entries = _scale_entries(entries, t_scale)
+    return entries, (ltype == "Word")
+
+
+def _align_word_entries_to_spotify(word_entries, sp_entries):
+    if not word_entries or not sp_entries:
+        return word_entries
+    def _norm(s):
+        return re.sub(r"[^a-zа-яё0-9]+", "", (s or "").lower())
+
+    sp_norm = [(e[0], _norm(e[1])) for e in sp_entries if e[1]]
+    if not sp_norm:
+        return word_entries
+
+    deltas = []
+    matched_shift = {}
+    for idx, item in enumerate(word_entries):
+        st, txt = item[0], item[1]
+        nt = _norm(txt)
+        if not nt:
+            continue
+        best_dt = None
+        best_abs = 999.0
+        for sp_t, sp_nt in sp_norm:
+            if sp_nt == nt or (len(nt) >= 6 and (nt in sp_nt or sp_nt in nt)):
+                dt = sp_t - st
+                if abs(dt) <= 3.0 and abs(dt) < best_abs:
+                    best_abs = abs(dt)
+                    best_dt = dt
+        if best_dt is not None:
+            matched_shift[idx] = best_dt
+            deltas.append(best_dt)
+
+    if not deltas:
+        return word_entries
+    deltas.sort()
+    med_dt = deltas[len(deltas) // 2]
+
+    out = []
+    for idx, item in enumerate(word_entries):
+        st, txt, words, bg_txt = item[:4]
+        bg_words = item[4] if len(item) > 4 else None
+        shift = matched_shift.get(idx, med_dt)
+        nw = [(wt + shift, wend + shift, wtxt) for wt, wend, wtxt in words] if words else None
+        nbw = [(wt + shift, wend + shift, wtxt) for wt, wend, wtxt in bg_words] if bg_words else None
+        out.append((st + shift, txt, nw, bg_txt, nbw))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def fetch_synced_lyrics(artist, title, album, duration_s, track_id=""):
+    if re.search(r"\b(inst\.?|inst\s+ver\.?|instrumental|karaoke|minus|off\s+vocal)\b", title, re.I):
+        return [], True
+    sp_official = fetch_spotify_official_lyrics(track_id)
+    sp_plain_fallback = None
+    sp_synced_entries = None
+    if sp_official is not None:
+        if sp_official[1]:
+            sp_synced_entries = sp_official[0]
+        else:
+            sp_plain_fallback = sp_official[0]
+
+    spicy = fetch_spicy_lyrics(track_id)
+    if spicy is not None:
+        return spicy
+
+    lp_entries, lp_is_word = (None, False)
+    if APP_SETTINGS.get("use_lyricsplus", True):
+        lp_entries, lp_is_word = fetch_lyricsplus(artist, title, album, duration_s, require_word=bool(sp_synced_entries))
+        if not (lp_entries and lp_is_word) and album:
+            lp_entries2, lp_is_word2 = fetch_lyricsplus(artist, title, "", duration_s, require_word=bool(sp_synced_entries))
+            if lp_entries2 and (lp_is_word2 or not lp_entries):
+                lp_entries, lp_is_word = lp_entries2, lp_is_word2
+        if lp_entries and lp_is_word:
+            return lp_entries, True
+
+    if sp_synced_entries is not None:
+        return sp_synced_entries, True
+
+    if not APP_SETTINGS.get("use_lrclib", True):
+        return (lp_entries, True) if lp_entries else ([], True)
+    headers = {"User-Agent": "cava-overlay/1.0"}
+    plain_fallback = None
+
+    def _scale_lrc_entries(entries, factor):
+        if abs(factor - 1.0) <= 0.04:
+            return entries
+        out = []
+        for item in entries:
+            st, txt, words, bg_txt = item[:4]
+            bg_words = item[4] if len(item) > 4 else None
+            nw = [(wt * factor, wend * factor, wtxt) for wt, wend, wtxt in words] if words else None
+            nbw = [(wt * factor, wend * factor, wtxt) for wt, wend, wtxt in bg_words] if bg_words else None
+            out.append((st * factor, txt, nw, bg_txt, nbw))
+        return out
+
+    req_speed_mods = {v.lower() for v in VARIANT_TAG_RE.findall(title)} & {"slowed", "sped up", "nightcore"}
+
+    # 1. Exact LRCLIB get
+    try:
+        url = (
+            f"https://lrclib.net/api/get"
+            f"?artist_name={urllib.parse.quote(artist)}"
+            f"&track_name={urllib.parse.quote(title)}"
+            f"&album_name={urllib.parse.quote(album)}"
+            f"&duration={duration_s}"
+        )
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.load(resp)
+        if data.get("syncedLyrics"):
+            ents = parse_lrc(data["syncedLyrics"])
+            mdur = float(data.get("duration") or 0)
+            if req_speed_mods and duration_s and mdur > 10:
+                sc = float(duration_s) / mdur
+                if 0.65 <= sc <= 1.45:
+                    ents = _scale_lrc_entries(ents, sc)
+            return ents, True
+        if data.get("plainLyrics"):
+            plain_fallback = data["plainLyrics"]
+    except Exception:
+        pass
+
+    clean_title = CLEAN_TITLE_RE.sub("", title).strip() or title
+
+    # 2. Search with artist + title
+    try:
+        url = f"https://lrclib.net/api/search?q={urllib.parse.quote(f'{artist} {clean_title}')}"
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            results = json.load(resp)
+        synced, plain = _pick_lrclib_match(results, artist, clean_title, album, duration_s, max_dur_diff=8)
+        if synced:
+            return parse_lrc(synced), True
+        if req_speed_mods and duration_s and results:
+            for item in results:
+                if item.get("syncedLyrics") and float(item.get("duration") or 0) > 10:
+                    it_vars = {v.lower() for v in VARIANT_TAG_RE.findall(item.get("trackName") or "")}
+                    if not (it_vars & {"slowed", "sped up", "nightcore"}):
+                        sc = float(duration_s) / float(item["duration"])
+                        if 0.65 <= sc <= 1.45:
+                            return _scale_lrc_entries(parse_lrc(item["syncedLyrics"]), sc), True
+        if plain and not plain_fallback:
+            plain_fallback = plain
+    except Exception:
+        pass
+
+    # 3. Fallback search by track_name alone
+    try:
+        url = f"https://lrclib.net/api/search?track_name={urllib.parse.quote(clean_title)}"
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            results = json.load(resp)
+        synced, plain = _pick_lrclib_match(
+            results, artist, clean_title, album, duration_s, max_dur_diff=5, allow_unique_dur=False
+        )
+        if synced:
+            return parse_lrc(synced), True
+        if plain and not plain_fallback:
+            plain_fallback = plain
+    except Exception:
+        pass
+
+    # Fallback to LyricsPlus Line-level if LRCLIB had no word-level
+    if lp_entries:
+        return lp_entries, True
+
+    if plain_fallback:
+        return _plain_to_entries(plain_fallback, duration_s), False
+    if sp_plain_fallback:
+        return _plain_to_entries(sp_plain_fallback, duration_s), False
+
+    return [], True
+
+
+def fetch_track_year(meta, track_id):
+    created = str(meta.get("xesam:contentCreated") or "")
+    m = re.match(r"(\d{4})", created.strip())
+    if m:
+        return m.group(1)
+    url = str(meta.get("xesam:url") or "")
+    if not url.startswith("https://open.spotify.com/track/") and "/com/spotify/track/" in str(track_id):
+        tid = str(track_id).rsplit("/", 1)[-1]
+        if tid:
+            url = f"https://open.spotify.com/track/{tid}"
+    if not url.startswith("https://open.spotify.com/track/"):
+        return ""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            html = resp.read(160000).decode("utf-8", "ignore")
+        m2 = re.search(r'music:release_date"[^>]*content="(\d{4})', html)
+        if m2:
+            return m2.group(1)
+    except Exception:
+        pass
+    return ""
+
+
+def extract_palette(url, return_luma=False):
+    req = urllib.request.Request(url, headers={"User-Agent": "cava-overlay/1.0"})
+    with urllib.request.urlopen(req, timeout=6) as resp:
+        data = resp.read()
+
+    loader = GdkPixbuf.PixbufLoader()
+    loader.write(data)
+    loader.close()
+    pixbuf = loader.get_pixbuf()
+    if pixbuf is None:
+        return (DEFAULT_STOPS, 0.35) if return_luma else DEFAULT_STOPS
+
+    scaled = pixbuf.scale_simple(24, 24, GdkPixbuf.InterpType.BILINEAR)
+    n_channels = scaled.get_n_channels()
+    rowstride = scaled.get_rowstride()
+    pixels = scaled.get_pixels()
+    w, h = scaled.get_width(), scaled.get_height()
+
+    buckets = Counter()
+    lum_sum = 0.0
+    total_px = max(1, w * h)
+    for y in range(h):
+        row_start = y * rowstride
+        for x in range(w):
+            idx = row_start + x * n_channels
+            r, g, b = pixels[idx], pixels[idx + 1], pixels[idx + 2]
+            lum_sum += (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+            mx, mn = max(r, g, b), min(r, g, b)
+            sat = (mx - mn) / 255.0
+            if mx < 28 or mn > 235:
+                continue
+            qr, qg, qb = (r // 24) * 24 + 12, (g // 24) * 24 + 12, (b // 24) * 24 + 12
+            buckets[(qr, qg, qb)] += 1 + int(sat * 6)
+
+    avg_lum = lum_sum / total_px
+    if not buckets:
+        return (DEFAULT_STOPS, avg_lum) if return_luma else DEFAULT_STOPS
+
+    chosen = []
+    for (r, g, b), _ in buckets.most_common(40):
+        cand = (r / 255.0, g / 255.0, b / 255.0)
+        if all(
+            abs(cand[0] - c[0]) + abs(cand[1] - c[1]) + abs(cand[2] - c[2]) > 0.25
+            for c in chosen
+        ):
+            chosen.append(cand)
+            if len(chosen) == 3:
+                break
+
+    if len(chosen) == 1:
+        c = chosen[0]
+        chosen = [c, (c[0] * 0.9, min(1.0, c[1] + 0.1), c[2]), (min(1.0, c[0] + 0.1), c[1] * 0.9, c[2])]
+    elif len(chosen) == 2:
+        c0, c1 = chosen
+        chosen = [c0, ((c0[0] + c1[0]) * 0.5, (c0[1] + c1[1]) * 0.5, (c0[2] + c1[2]) * 0.5), c1]
+
+    return (chosen, avg_lum) if return_luma else chosen
+
+
+def pick_matching_wallpaper(raw_colors, recent_paths, cover_lum=None):
+    try:
+        with open(WALLPAPER_INDEX, "r", encoding="utf-8") as f:
+            index = json.load(f)
+    except Exception:
+        return None
+
+    target_main = raw_colors[0]
+    target_sec = raw_colors[1] if len(raw_colors) > 1 else target_main
+    t_lum = cover_lum if cover_lum is not None else (0.299 * target_main[0] + 0.587 * target_main[1] + 0.114 * target_main[2])
+    cover_hsv = [colorsys.rgb_to_hsv(*c) for c in raw_colors]
+    cover_chr = [(h, s) for h, s, _v in cover_hsv if s > 0.12]
+    dom_weights = (0.42, 0.26, 0.16, 0.10, 0.06)
+    recent_set = set(recent_paths)
+    scored_fresh = []
+    scored_all = []
+
+    for fname, wp_colors in index.items():
+        if not wp_colors:
+            continue
+        fpath = os.path.join(WALLPAPER_DIR, fname)
+        if not os.path.exists(fpath):
+            continue
+
+        # 1) Cover -> Wallpaper: cover main & secondary colors must appear prominently
+        d1 = min(
+            ((target_main[0] - c[0]) ** 2 + (target_main[1] - c[1]) ** 2 + (target_main[2] - c[2]) ** 2) * (1.0 + i * 0.25)
+            for i, c in enumerate(wp_colors)
+        )
+        d2 = min(
+            ((target_sec[0] - c[0]) ** 2 + (target_sec[1] - c[1]) ** 2 + (target_sec[2] - c[2]) ** 2) * (1.0 + i * 0.20)
+            for i, c in enumerate(wp_colors)
+        )
+
+        # 2) Wallpaper -> Cover: penalize dominant chromatic wallpaper colors that clash with the cover
+        clash = 0.0
+        for i, c in enumerate(wp_colors[:3]):
+            wt = dom_weights[i]
+            wh, ws, _wv = colorsys.rgb_to_hsv(*c)
+            if ws > 0.18:
+                rgb_d = min((c[0] - rc[0]) ** 2 + (c[1] - rc[1]) ** 2 + (c[2] - rc[2]) ** 2 for rc in raw_colors)
+                hd = min(min(abs(wh - ch), 1.0 - abs(wh - ch)) for ch, _cs in cover_chr) if cover_chr else 0.0
+                clash += wt * (rgb_d * 0.6 + (hd ** 2) * 3.5)
+
+        # 3) Overall brightness / mood match
+        w_sum = 0.0
+        wp_lum = 0.0
+        for i, c in enumerate(wp_colors):
+            wt = dom_weights[i] if i < len(dom_weights) else 0.04
+            wp_lum += wt * (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2])
+            w_sum += wt
+        wp_lum /= max(1e-6, w_sum)
+        dlum = (t_lum - wp_lum) ** 2
+        bright_pen = max(0.0, wp_lum - 0.68) * 3.5
+
+        score = d1 * 1.2 + d2 * 0.6 + clash * 2.5 + dlum * 1.6 + bright_pen
+        scored_all.append((score, fpath))
+        if fpath not in recent_set:
+            scored_fresh.append((score, fpath))
+
+    pool = scored_fresh if scored_fresh else scored_all
+    if not pool:
+        return None
+    pool.sort(key=lambda item: item[0])
+    best_s = pool[0][0]
+    top = [p for s, p in pool[:3] if s <= best_s + 0.04]
+    return random.choice(top if top else [pool[0][1]])
+
+
+_DOKI_THEMES_CACHE = None
+_DOKI_LAST_ID = None
+_DOKI_RECENT_IDS = deque(maxlen=8)
+_DOKI_BASE_CSS_CACHE = None
+_DOKI_LIVE_CSS = ""
+_DOKI_WS_CLIENTS = []
+_DOKI_WS_LOCK = threading.Lock()
+_DOKI_WS_STARTED = False
+
+
+def _ws_encode_text(msg):
+    data = msg.encode("utf-8")
+    n = len(data)
+    if n < 126:
+        hdr = bytes([0x81, n])
+    elif n < 65536:
+        hdr = bytes([0x81, 126]) + n.to_bytes(2, "big")
+    else:
+        hdr = bytes([0x81, 127]) + n.to_bytes(8, "big")
+    return hdr + data
+
+
+def _ws_broadcast(msg):
+    if not msg:
+        return
+    frame = _ws_encode_text(msg)
+    with _DOKI_WS_LOCK:
+        dead = []
+        for s in _DOKI_WS_CLIENTS:
+            try:
+                s.sendall(frame)
+            except Exception:
+                dead.append(s)
+        for s in dead:
+            _DOKI_WS_CLIENTS.remove(s)
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def _start_doki_ws_server():
+    global _DOKI_WS_STARTED
+    if _DOKI_WS_STARTED:
+        return
+    _DOKI_WS_STARTED = True
+    import socket, hashlib, base64
+
+    def serve():
+        try:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 47891))
+            srv.listen(8)
+        except Exception:
+            return
+        while True:
+            try:
+                conn, _ = srv.accept()
+                req = conn.recv(4096).decode("utf-8", "ignore")
+                m = re.search(r"Sec-WebSocket-Key:\s*(\S+)", req, re.I)
+                if not m:
+                    conn.close()
+                    continue
+                acc = base64.b64encode(hashlib.sha1((m.group(1) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode("ascii")
+                resp = (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {acc}\r\n\r\n"
+                )
+                conn.sendall(resp.encode("ascii"))
+                with _DOKI_WS_LOCK:
+                    _DOKI_WS_CLIENTS.append(conn)
+                if _DOKI_LIVE_CSS:
+                    conn.sendall(_ws_encode_text(_DOKI_LIVE_CSS))
+            except Exception:
+                pass
+
+    threading.Thread(target=serve, daemon=True).start()
+
+
+def _hex_to_rgb(hx):
+    hx = (hx or "").strip().lstrip("#")
+    if len(hx) >= 6:
+        try:
+            return (int(hx[0:2], 16) / 255.0, int(hx[2:4], 16) / 255.0, int(hx[4:6], 16) / 255.0)
+        except Exception:
+            pass
+    return (0.12, 0.12, 0.16)
+
+
+_IDE_ENV_CACHE = None
+
+
+def _detect_ide_env():
+    global _IDE_ENV_CACHE
+    if _IDE_ENV_CACHE is not None:
+        return _IDE_ENV_CACHE
+    import glob
+    candidates = [
+        {
+            "kind": "codium",
+            "label": "VSCodium",
+            "procs": ("codium", "vscodium"),
+            "settings": os.path.expanduser("~/.config/VSCodium/User/settings.json"),
+            "ext_globs": [
+                os.path.expanduser("~/.vscode-oss/extensions/unthrottled.doki-theme-*"),
+                os.path.expanduser("~/.config/VSCodium/User/extensions/unthrottled.doki-theme-*"),
+            ],
+            "app_dirs": [
+                os.path.expanduser("~/Applications/VSCodium/resources/app"),
+                "/usr/share/vscodium/resources/app",
+                "/opt/vscodium-bin/resources/app",
+                "/usr/lib/vscodium/resources/app",
+                "/usr/share/codium/resources/app",
+            ],
+        },
+        {
+            "kind": "code",
+            "label": "VS Code",
+            "procs": ("code",),
+            "settings": os.path.expanduser("~/.config/Code/User/settings.json"),
+            "ext_globs": [
+                os.path.expanduser("~/.vscode/extensions/unthrottled.doki-theme-*"),
+            ],
+            "app_dirs": [
+                "/usr/share/code/resources/app",
+                "/opt/visual-studio-code/resources/app",
+                os.path.expanduser("~/Applications/VSCode/resources/app"),
+                "/usr/lib/code/resources/app",
+            ],
+        },
+    ]
+    running_comms = set()
+    try:
+        for pid in os.listdir("/proc"):
+            if pid.isdigit():
+                try:
+                    running_comms.add(open(f"/proc/{pid}/comm", "r", errors="ignore").read().strip().lower())
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    best = None
+    best_score = -1
+    for c in candidates:
+        app_dir = next((d for d in c["app_dirs"] if os.path.exists(os.path.join(d, "product.json"))), None)
+        ext_dir = None
+        for g in c["ext_globs"]:
+            matches = sorted(glob.glob(g))
+            if matches:
+                ext_dir = matches[-1]
+                break
+        has_cfg = os.path.exists(c["settings"])
+        is_run = any(p in running_comms for p in c["procs"])
+        sc = (10 if is_run else 0) + (4 if ext_dir else 0) + (2 if app_dir else 0) + (1 if has_cfg else 0)
+        if sc > best_score:
+            best_score = sc
+            best = {
+                "kind": c["kind"],
+                "label": c["label"],
+                "settings": c["settings"],
+                "ext_dir": ext_dir,
+                "app_dir": app_dir,
+            }
+    if best is None or best_score <= 0:
+        best = {"kind": "codium", "label": "VSCodium", "settings": candidates[0]["settings"], "ext_dir": None, "app_dir": None}
+    _IDE_ENV_CACHE = best
+    return best
+
+
+def _load_doki_themes():
+    global _DOKI_THEMES_CACHE
+    if _DOKI_THEMES_CACHE is not None:
+        return _DOKI_THEMES_CACHE
+    out = []
+    try:
+        ide = _detect_ide_env()
+        ext_dir = ide.get("ext_dir")
+        if not ext_dir:
+            _DOKI_THEMES_CACHE = []
+            return []
+        defs_s = open(os.path.join(ext_dir, "out", "DokiThemeDefinitions.js"), "r", encoding="utf-8").read()
+        defs = json.loads(defs_s[defs_s.index("[") : defs_s.rindex("]") + 1])
+        pkg = json.load(open(os.path.join(ext_dir, "package.json"), "r", encoding="utf-8"))
+        id_to_path = {t.get("id"): os.path.join(ext_dir, t.get("path", "")) for t in pkg.get("contributes", {}).get("themes", [])}
+        for item in defs:
+            td = item.get("themeDefinition", {})
+            inf = td.get("information", {})
+            tid = inf.get("id")
+            tpath = id_to_path.get(tid)
+            if not tid or not tpath or not os.path.exists(tpath):
+                continue
+            cols = json.load(open(tpath, "r", encoding="utf-8")).get("colors", {})
+            bg_rgb = _hex_to_rgb(cols.get("editor.background"))
+            ac_hex = cols.get("activityBarBadge.background") or cols.get("button.background") or cols.get("textLink.foreground")
+            ac_rgb = _hex_to_rgb(ac_hex)
+            st_def = (td.get("stickers") or {}).get("default") or {}
+            out.append({
+                "id": tid,
+                "name": inf.get("name", ""),
+                "dark": bool(inf.get("dark", True)),
+                "bg": bg_rgb,
+                "accent": ac_rgb,
+                "sticker_path": st_def.get("path", ""),
+                "sticker_name": st_def.get("name", ""),
+                "anchor": st_def.get("anchoring", "right"),
+            })
+    except Exception:
+        pass
+    _DOKI_THEMES_CACHE = out
+    return out
+
+
+def sync_vscodium_doki_theme(raw_colors, cover_lum=None, trans_mode="fade", trans_ms=900):
+    global _DOKI_LAST_ID, _DOKI_LIVE_CSS, _DOKI_BASE_CSS_CACHE
+    _start_doki_ws_server()
+    ide = _detect_ide_env()
+    themes = _load_doki_themes()
+    if not themes:
+        return
+    codium_cfg = ide["settings"]
+    if not os.path.exists(codium_cfg):
+        return
+
+    pool = [t for t in themes if t["dark"]] or themes
+    cov_hsv = [(c, colorsys.rgb_to_hsv(*c), i) for i, c in enumerate(raw_colors)]
+    vivid_sorted = sorted(cov_hsv, key=lambda x: x[1][1] * (1.0 - 0.10 * x[2]), reverse=True)
+    t_accent = vivid_sorted[0][0]
+    t_accent2 = vivid_sorted[1][0] if len(vivid_sorted) > 1 else t_accent
+    ah_cov, as_cov, _ = colorsys.rgb_to_hsv(*t_accent)
+    ah2_cov, as2_cov, _ = colorsys.rgb_to_hsv(*t_accent2)
+
+    t_main = raw_colors[0]
+    th, ts, _ = colorsys.rgb_to_hsv(*t_main)
+    tlum = cover_lum if cover_lum is not None else (0.299 * t_main[0] + 0.587 * t_main[1] + 0.114 * t_main[2])
+    recent_set = set(_DOKI_RECENT_IDS)
+
+    scored_fresh = []
+    scored_all = []
+    for t in pool:
+        ac, bg = t["accent"], t["bg"]
+        ah, asat, _ = colorsys.rgb_to_hsv(*ac)
+        bh, bsat, _ = colorsys.rgb_to_hsv(*bg)
+
+        # Match theme accent against the cover's most vivid colors
+        d_ac1 = (t_accent[0] - ac[0]) ** 2 + (t_accent[1] - ac[1]) ** 2 + (t_accent[2] - ac[2]) ** 2
+        d_ac2 = (t_accent2[0] - ac[0]) ** 2 + (t_accent2[1] - ac[1]) ** 2 + (t_accent2[2] - ac[2]) ** 2
+        d_ac = min(d_ac1, d_ac2 * 1.15)
+
+        if as_cov > 0.18 and asat > 0.15:
+            dh1 = min(abs(ah_cov - ah), 1.0 - abs(ah_cov - ah))
+            dh2 = min(abs(ah2_cov - ah), 1.0 - abs(ah2_cov - ah)) if as2_cov > 0.18 else dh1
+            dh = min(dh1, dh2 * 1.15)
+        elif as_cov > 0.18:
+            dh = 0.22
+        else:
+            dh = 0.0
+
+        # Match theme editor background against cover mood & dominant hue
+        d_bg = min(
+            (rc[0] - bg[0]) ** 2 + (rc[1] - bg[1]) ** 2 + (rc[2] - bg[2]) ** 2
+            for rc in raw_colors[:3]
+        )
+        ref_h, ref_s = (th, ts) if ts > 0.18 else (ah_cov, as_cov)
+        if ref_s > 0.18 and bsat > 0.16:
+            bg_dh = min(abs(ref_h - bh), 1.0 - abs(ref_h - bh))
+        elif ref_s > 0.28 and bsat <= 0.16:
+            # Slight preference for tinted dark themes when cover is vivid
+            bg_dh = 0.14
+        else:
+            bg_dh = 0.0
+
+        blum = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2]
+        sc = d_ac * 1.35 + d_bg * 0.75 + (dh ** 2) * 2.4 + (bg_dh ** 2) * 2.2 + ((tlum * 0.35 - blum) ** 2) * 0.9
+        scored_all.append((sc, t))
+        if t["id"] not in recent_set:
+            scored_fresh.append((sc, t))
+
+    candidates = scored_fresh if scored_fresh else scored_all
+    if not candidates:
+        return
+    candidates.sort(key=lambda item: item[0])
+    best_sc = candidates[0][0]
+    top = [t for sc, t in candidates[:4] if sc <= best_sc + 0.06]
+    best = random.choice(top if top else [candidates[0][1]])
+
+    if not best or best["id"] == _DOKI_LAST_ID:
+        return
+    _DOKI_LAST_ID = best["id"]
+    _DOKI_RECENT_IDS.append(best["id"])
+
+    try:
+        with open(codium_cfg, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        if cfg.get("workbench.colorTheme") != best["id"]:
+            cfg["workbench.colorTheme"] = best["id"]
+            tmp = codium_cfg + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=4)
+            os.replace(tmp, codium_cfg)
+    except Exception:
+        pass
+
+    app_dir = ide.get("app_dir")
+    css_path = os.path.join(app_dir, "out", "vs", "workbench", "workbench.desktop.main.css") if app_dir else ""
+    copy_path = (css_path + ".copy") if css_path else ""
+    prod_path = os.path.join(app_dir, "product.json") if app_dir else ""
+    if not (best["sticker_path"] and best["sticker_name"]):
+        return
+    try:
+        import base64, hashlib
+        cache_dir = os.path.expanduser("~/.cache/cava-overlay/doki")
+        os.makedirs(cache_dir, exist_ok=True)
+        st_file = os.path.join(cache_dir, "st_" + best["sticker_name"])
+        wp_file = os.path.join(cache_dir, "wp_" + best["sticker_name"])
+        hdrs = {"User-Agent": "cava-overlay/1.0"}
+        if not os.path.exists(st_file):
+            with urllib.request.urlopen(urllib.request.Request(f"https://doki.assets.unthrottled.io/stickers/vscode{best['sticker_path']}", headers=hdrs), timeout=10) as r:
+                open(st_file, "wb").write(r.read())
+        if not os.path.exists(wp_file):
+            with urllib.request.urlopen(urllib.request.Request(f"https://doki.assets.unthrottled.io/backgrounds/wallpapers/transparent/{best['sticker_name']}", headers=hdrs), timeout=10) as r:
+                open(wp_file, "wb").write(r.read())
+        st_b64 = "data:image/png;base64," + base64.b64encode(open(st_file, "rb").read()).decode("ascii")
+        wp_b64 = "data:image/png;base64," + base64.b64encode(open(wp_file, "rb").read()).decode("ascii")
+        anchor = best.get("anchor") or "right"
+        patch = f"""/* Background Image */
+  [id="workbench.parts.editor"] .split-view-view .editor-container .editor-instance>.monaco-editor .overflow-guard>.monaco-scrollable-element>.monaco-editor-background{{background: none;}}
+  [id="workbench.parts.editor"] .split-view-view .editor-container .editor-instance>.monaco-editor .overflow-guard>.monaco-scrollable-element::before,
+  .overflow-guard,.tab,.settings-editor>.settings-body .settings-toc-container,.tabs-container,.monaco-pane-view,.composite.title,.editor-container,button.getting-started-category,div.header,.content,.monaco-select-box,.pane-header,.minimap-decorations-layer,.xterm-cursor-layer,.decorationsOverviewRuler,.monaco-workbench .part.editor>.content .editor-group-container>.title .tabs-breadcrumbs .breadcrumbs-control,.ref-tree,.head,.monaco-workbench .part.editor>.content .editor-group-container>.title .editor-actions,.welcomePageFocusElement
+  {{background-image: url('{wp_b64}') !important;background-position: {anchor} !important;background-attachment: fixed !important;background-repeat: no-repeat !important;background-size: cover !important;}}
+  .monaco-list.list_id_1 .monaco-list-rows,.settings-tree-container > .monaco-list > .monaco-scrollable-element > .monaco-list-rows,.monaco-list.list_id_2:not(.drop-target) .monaco-list-row:hover:not(.selected):not(.focused),.lines-content.monaco-editor-background,.overflow-guard > .margin,.overflow-guard > .margin > .margin-view-overlays,.monaco-workbench .part.panel > .content .monaco-editor .monaco-editor-background,[id="workbench.panel.repl"] *{{background-color: transparent !important;}}
+  .quick-input-widget{{backdrop-filter: blur(5px) !important;}}
+  .monaco-breadcrumbs{{background-color: #00000000 !important;}}
+  [id="workbench.view.explorer"] .monaco-list-rows,[id="workbench.view.explorer"] .pane-header,[id="workbench.view.explorer"] .monaco-pane-view,[id="workbench.view.explorer"] .split-view-view,[id="workbench.view.explorer"] .monaco-tl-twistie,[id="terminal"] .pane-header,[id="terminal"] .monaco-pane-view,.explorer-folders-view > .monaco-list > .monaco-scrollable-element > .monaco-list-rows,.show-file-icons > .monaco-list > .monaco-scrollable-element > .monaco-list-rows,.extensions-list > .monaco-list > .monaco-scrollable-element > .monaco-list-rows,div.details .header-container .header{{background-color: #00000000 !important;background-image: none !important;border: none !important;}}
+  .monaco-icon-label-container{{background: none !important;}}
+  /* Stickers */
+  body > .monaco-workbench > .monaco-grid-view > .monaco-grid-branch-node > .monaco-split-view2 > .split-view-container::after,
+  body > .monaco-workbench > .monaco-grid-view > .monaco-grid-branch-node > .monaco-split-view2 > .monaco-scrollable-element > .split-view-container::after
+  {{background-image: url('{st_b64}');content:'';pointer-events:none;position:absolute;z-index:100;width:100%;height:100%;background-repeat:no-repeat;opacity:1;background-position:bottom 28px right 16px;background-size:auto 220px;}}
+  .monaco-workbench>.notifications-center,.notifications-toasts{{z-index: 9002 !important;}}
+  .notification-toast{{backdrop-filter: blur(2px) !important;}}
+  .monaco-workbench .part.editor.has-watermark>.content.empty .editor-group-container>.editor-group-letterpress,.part.editor>.content .editor-group-container .editor-group-watermark>.letterpress,.monaco-workbench .part.editor>.content .editor-group-container>.editor-group-watermark>.shortcuts>.watermark-box,.monaco-workbench .part.editor>.content.empty>.watermark>.watermark-box{{display: none !important;}}
+  .monaco-workbench, .monaco-workbench .part, .monaco-editor, .monaco-editor-background, .tabs-container, .tab {{transition: background-color 0.7s ease, color 0.45s ease, border-color 0.55s ease !important;}}
+"""
+        payload_msg = json.dumps({
+            "type": "theme",
+            "css": patch,
+            "mode": trans_mode,
+            "ms": int(max(250, min(2500, trans_ms))),
+        })
+        _DOKI_LIVE_CSS = payload_msg
+        _ws_broadcast(payload_msg)
+        if css_path and prod_path and os.path.exists(css_path) and os.path.exists(prod_path) and os.access(css_path, os.W_OK):
+            if not os.path.exists(copy_path):
+                open(copy_path, "w", encoding="utf-8").write(open(css_path, "r", encoding="utf-8").read())
+            if _DOKI_BASE_CSS_CACHE is None:
+                _DOKI_BASE_CSS_CACHE = open(copy_path, "r", encoding="utf-8").read()
+            new_css = _DOKI_BASE_CSS_CACHE + "\n" + patch
+            open(css_path, "w", encoding="utf-8").write(new_css)
+            new_sum = base64.b64encode(hashlib.sha256(new_css.encode("utf-8")).digest()).decode("ascii").rstrip("=")
+            pd = json.load(open(prod_path, "r", encoding="utf-8"))
+            if "checksums" in pd:
+                pd["checksums"]["vs/workbench/workbench.desktop.main.css"] = new_sum
+                tmp_p = prod_path + ".tmp"
+                json.dump(pd, open(tmp_p, "w", encoding="utf-8"), indent=2)
+                os.replace(tmp_p, prod_path)
+    except Exception:
+        pass
+
+
+def load_cover_surface(path, target_w, target_h):
+    pb = GdkPixbuf.Pixbuf.new_from_file(path)
+    sw, sh = pb.get_width(), pb.get_height()
+    scale = max(target_w / sw, target_h / sh)
+    nw, nh = max(1, int(round(sw * scale))), max(1, int(round(sh * scale)))
+    scaled = pb.scale_simple(nw, nh, GdkPixbuf.InterpType.BILINEAR)
+    x_off = max(0, (nw - target_w) // 2)
+    y_off = max(0, (nh - target_h) // 2)
+    cropped = scaled.new_subpixbuf(x_off, y_off, min(target_w, nw), min(target_h, nh))
+
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, target_w, target_h)
+    cr = cairo.Context(surf)
+    Gdk.cairo_set_source_pixbuf(cr, cropped, 0, 0)
+    cr.paint()
+    return surf
+
+
+def make_blurred_top_surface(path, target_w, target_h, strip_h=280):
+    """Blurred top strip surface of the wallpaper."""
+    pb = GdkPixbuf.Pixbuf.new_from_file(path)
+    sw, sh = pb.get_width(), pb.get_height()
+    scale = max(target_w / sw, target_h / sh)
+    nw, nh = max(1, int(round(sw * scale))), max(1, int(round(sh * scale)))
+    scaled = pb.scale_simple(nw, nh, GdkPixbuf.InterpType.BILINEAR)
+    x_off = max(0, (nw - target_w) // 2)
+    y_off = max(0, (nh - target_h) // 2)
+    top_pb = scaled.new_subpixbuf(x_off, y_off, min(target_w, nw), min(strip_h, nh))
+    tiny = top_pb.scale_simple(max(1, target_w // 20), max(1, strip_h // 20), GdkPixbuf.InterpType.BILINEAR)
+    blurred = tiny.scale_simple(target_w, strip_h, GdkPixbuf.InterpType.BILINEAR)
+
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, target_w, strip_h)
+    cr = cairo.Context(surf)
+    Gdk.cairo_set_source_pixbuf(cr, blurred, 0, 0)
+    cr.paint()
+    return surf
+
+
+def apply_wallpaper(path):
+    if shutil.which("plasma-apply-wallpaperimage"):
+        cmd = ["plasma-apply-wallpaperimage", path]
+    elif shutil.which("swww"):
+        cmd = ["swww", "img", path]
+    elif shutil.which("gsettings"):
+        uri = f"file://{path}"
+        for key in ("picture-uri", "picture-uri-dark"):
+            subprocess.run(
+                ["gsettings", "set", "org.gnome.desktop.background", key, uri],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+        return
+    else:
+        return
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+class LyricsBar(Gtk.Window):
+    """Top-center lyrics pill."""
+
+    WIDTH = 1320
+    HEIGHT = 420
+
+    def __init__(self, monitor):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.bar_open = 0.0
+        self.target_open = 0.0
+        self.expanded = False
+        self.expand_anim = 0.0
+        self.cur_line = ""
+        self.cur_line_id = None
+        self.cur_bg = ""
+        self.bg_anim = 0.0
+        self.prev_line = ""
+        self.prev_lines = ["", ""]
+        self.next_lines = ["", "", ""]
+        self.track_label = ""
+        self.line_anim = 1.0
+        self.line_progress = 0.0
+        self.display_progress = 0.0
+        self.bg_progress = 0.0
+        self.display_bg_progress = 0.0
+        self.embers_anim = 0.0
+        self.settings_mode = False
+        self.settings_anim = 0.0
+        self._drag_slider = None
+        self._drag_kind = None
+        self._hover_key = None
+        self._settings_tab = "lyrics"
+        self.has_secondary_mon = False
+        self.parent_overlay = None
+        self._wp_scroll = 0
+        self._wp_thumbs = {}
+        self._wp_thumbs_loading = set()
+        self._tab_anim = 0.0
+        self._anim_vals = {}
+        self._setting_hitboxes = []
+        self._lyric_hitboxes = []
+        self._line_times = [None, None, None, None, None]
+        self._hover_lyric_idx = None
+        self._ctrl_hitboxes = []
+        self._hover_ctrl = None
+        self._ctrl_pulse = {"prev": 0.0, "play_pause": 0.0, "next": 0.0}
+        self._holding = False
+        self._hold_fired = False
+        self._hold_tid = None
+        self._press_anim = 0.0
+        self._pop_impulse = 0.0
+        self._gear_rect = None
+        self._smooth_font_opts = cairo.FontOptions()
+        self._smooth_font_opts.set_hint_style(cairo.HintStyle.NONE)
+        self._smooth_font_opts.set_hint_metrics(cairo.HintMetrics.OFF)
+        self.is_instrumental = False
+        self.cur_pill_w = 140.0
+        self.cur_pill_rect = (0, 0, 0, 0)
+        self.energy = 0.0
+        self.mini_bars = [0.2] * 5
+        self.blur_surf = None
+        self.mon_w = 1920
+        self.accent_rgb = list(DEFAULT_STOPS[0])
+        self.accent_rgb2 = list(DEFAULT_STOPS[2])
+        self.stops = [list(c) for c in DEFAULT_STOPS]
+
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None and screen.is_composited():
+            self.set_visual(visual)
+        self.set_app_paintable(True)
+        self.set_decorated(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_accept_focus(False)
+
+        GtkLayerShell.init_for_window(self)
+        if monitor is not None:
+            GtkLayerShell.set_monitor(self, monitor)
+        GtkLayerShell.set_layer(
+            self,
+            GtkLayerShell.Layer.TOP if APP_SETTINGS.get("lyrics_on_top", False) else GtkLayerShell.Layer.BOTTOM,
+        )
+        GtkLayerShell.set_namespace(self, "cava-lyrics")
+        GtkLayerShell.set_exclusive_zone(self, -1)
+        GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.NONE)
+        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.TOP, True)
+        GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, 48)
+
+        self.set_size_request(self.WIDTH, self.HEIGHT)
+        self.font_desc = Pango.FontDescription("Adwaita Sans SemiBold 11.5")
+        self.exp_font_desc = Pango.FontDescription("Adwaita Sans Bold 13")
+        self.sub_font_desc = Pango.FontDescription("Adwaita Sans SemiBold 11")
+        self.bg_font_desc = Pango.FontDescription("Adwaita Sans Medium Italic 10")
+        self.meta_font_desc = Pango.FontDescription("Adwaita Sans Medium 9.5")
+
+        self.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+        )
+        self.connect("button-press-event", self.on_click)
+        self.connect("button-release-event", self.on_release)
+        self.connect("motion-notify-event", self.on_motion)
+        self.connect("draw", self.on_draw)
+        self.connect("realize", self.update_input_region)
+        self.connect("map-event", self.update_input_region)
+        self.connect("size-allocate", self.update_input_region)
+
+    def _apply_slider_x(self, item, x):
+        sx, sw, lo, hi, step, is_int, key = item
+        frac = max(0.0, min(1.0, (x - sx) / max(1.0, sw)))
+        val = lo + frac * (hi - lo)
+        val = round(val / step) * step
+        val = max(lo, min(hi, val))
+        APP_SETTINGS[key] = int(round(val)) if is_int else round(val, 4)
+        save_settings(APP_SETTINGS)
+        self.queue_draw()
+
+    def _apply_drag_kind(self, kind, x):
+        items = [(rect, payload) for k, rect, payload in self._setting_hitboxes if k == kind]
+        if not items:
+            return
+        chosen = None
+        for rect, payload in items:
+            rx, _ry, rw, _rh = rect
+            if rx <= x <= rx + rw:
+                chosen = payload
+                break
+        if chosen is None:
+            if x < items[0][0][0]:
+                chosen = items[0][1]
+            elif x > items[-1][0][0] + items[-1][0][2]:
+                chosen = items[-1][1]
+            else:
+                chosen = min(items, key=lambda it: abs((it[0][0] + it[0][2] * 0.5) - x))[1]
+        if kind == "tab" and chosen != self._settings_tab:
+            self._settings_tab = chosen
+            self.queue_draw()
+        elif kind == "eq_style" and APP_SETTINGS.get("eq_style") != chosen:
+            APP_SETTINGS["eq_style"] = chosen
+            save_settings(APP_SETTINGS)
+            self.queue_draw()
+        elif kind == "wp_mode" and APP_SETTINGS.get("wp_trans_mode") != chosen:
+            APP_SETTINGS["wp_trans_mode"] = chosen
+            save_settings(APP_SETTINGS)
+            self.queue_draw()
+        elif kind == "pill_style" and APP_SETTINGS.get("pill_style") != chosen:
+            APP_SETTINGS["pill_style"] = chosen
+            presets = {
+                "glass": (0.78, 12, 1.0),
+                "neon": (0.82, 14, 1.5),
+                "minimal": (0.68, 10, 0.65),
+                "oled": (0.96, 12, 1.1),
+            }
+            if chosen in presets:
+                op, rad, gl = presets[chosen]
+                APP_SETTINGS["pill_opacity"] = op
+                APP_SETTINGS["pill_radius"] = rad
+                APP_SETTINGS["glow_intensity"] = gl
+            save_settings(APP_SETTINGS)
+            self.queue_draw()
+
+    def _on_long_press(self):
+        self._hold_tid = None
+        if not self._holding:
+            return False
+        self._hold_fired = True
+        self._holding = False
+        self._pop_impulse = 1.0
+        if not self.expanded or not self.settings_mode:
+            self.expanded = True
+            self.settings_mode = True
+            self._drag_kind = "tab"
+        else:
+            self.settings_mode = False
+        self.queue_draw()
+        return False
+
+    def on_release(self, _widget, event):
+        self._drag_slider = None
+        self._drag_kind = None
+        self._drag_kind = None
+        if self._hold_tid is not None:
+            GLib.source_remove(self._hold_tid)
+            self._hold_tid = None
+        if self._holding and event.button == 1:
+            self._holding = False
+            if not self._hold_fired:
+                self._pop_impulse = 0.55
+                self.expanded = not self.expanded
+                if not self.expanded:
+                    self.settings_mode = False
+            self.queue_draw()
+            return True
+        self._holding = False
+        return False
+
+    def on_motion(self, _widget, event):
+        if self._drag_slider is not None:
+            self._apply_slider_x(self._drag_slider, event.x)
+            return True
+        if self._drag_kind is not None:
+            self._apply_drag_kind(self._drag_kind, event.x)
+            return True
+        if self.settings_mode and self.settings_anim > 0.5:
+            new_hover = None
+            for kind, rect, payload in self._setting_hitboxes:
+                rx, ry, rw, rh = rect
+                if rx <= event.x <= rx + rw and ry <= event.y <= ry + rh:
+                    if kind == "wp_nav" and isinstance(payload, str):
+                        new_hover = f"wp_{payload}"
+                    else:
+                        new_hover = payload if payload is not None else kind
+                    break
+            if new_hover != self._hover_key:
+                self._hover_key = new_hover
+                self.queue_draw()
+        elif self.expanded and not self.settings_mode and self.settings_anim < 0.2:
+            new_chover = None
+            for c_act, rect in self._ctrl_hitboxes:
+                rx, ry, rw, rh = rect
+                if rx <= event.x <= rx + rw and ry <= event.y <= ry + rh:
+                    new_chover = c_act
+                    break
+            new_lhover = None
+            if new_chover is None:
+                for idx_s, rect, _lt in self._lyric_hitboxes:
+                    rx, ry, rw, rh = rect
+                    if rx <= event.x <= rx + rw and ry <= event.y <= ry + rh:
+                        new_lhover = idx_s
+                        break
+            if new_chover != self._hover_ctrl or new_lhover != self._hover_lyric_idx:
+                self._hover_ctrl = new_chover
+                self._hover_lyric_idx = new_lhover
+                self.queue_draw()
+        elif self._hover_lyric_idx is not None or self._hover_ctrl is not None:
+            self._hover_lyric_idx = None
+            self._hover_ctrl = None
+            self.queue_draw()
+        return False
+
+    def on_click(self, _widget, event):
+        if self.bar_open <= 0.2:
+            return False
+        if event.button == 3:
+            self.settings_mode = not self.settings_mode
+            if self.settings_mode:
+                self.expanded = True
+            self.queue_draw()
+            return True
+        if event.button == 1:
+            if self._gear_rect is not None and self.expanded:
+                gx, gy, gw, gh = self._gear_rect
+                if gx <= event.x <= gx + gw and gy <= event.y <= gy + gh:
+                    self.settings_mode = not self.settings_mode
+                    self.queue_draw()
+                    return True
+            if self.expanded and not self.settings_mode and self.settings_anim < 0.2 and self.parent_overlay is not None:
+                for c_act, rect in self._ctrl_hitboxes:
+                    rx, ry, rw, rh = rect
+                    if rx <= event.x <= rx + rw and ry <= event.y <= ry + rh:
+                        self._ctrl_pulse[c_act] = 1.0
+                        self.parent_overlay.media_control(c_act)
+                        self.queue_draw()
+                        return True
+                for _idx_s, rect, lt in self._lyric_hitboxes:
+                    rx, ry, rw, rh = rect
+                    if rx <= event.x <= rx + rw and ry <= event.y <= ry + rh and lt is not None:
+                        self.parent_overlay.seek_to_sec(lt)
+                        return True
+            if self.settings_mode and self.settings_anim > 0.5:
+                for kind, rect, payload in self._setting_hitboxes:
+                    rx, ry, rw, rh = rect
+                    if rx <= event.x <= rx + rw and ry <= event.y <= ry + rh:
+                        if kind == "slider":
+                            self._drag_slider = payload
+                            self._apply_slider_x(payload, event.x)
+                        elif kind in ("tab", "eq_style", "wp_mode", "pill_style"):
+                            self._drag_kind = kind
+                            self._apply_drag_kind(kind, event.x)
+                        elif kind == "wp_nav" and self.parent_overlay is not None:
+                            if payload == "file":
+                                self.parent_overlay.choose_wallpaper_file()
+                            elif payload == "scroll_prev":
+                                files = self.parent_overlay.get_wallpaper_list()
+                                if files:
+                                    self._wp_scroll = (self._wp_scroll - 4) % len(files)
+                            elif payload == "scroll_next":
+                                files = self.parent_overlay.get_wallpaper_list()
+                                if files:
+                                    self._wp_scroll = (self._wp_scroll + 4) % len(files)
+                            elif isinstance(payload, tuple) and payload[0] == "pick":
+                                self.parent_overlay.apply_manual_wallpaper(os.path.join(WALLPAPER_DIR, payload[1]))
+                            else:
+                                self.parent_overlay.step_manual_wallpaper(payload)
+                            self.queue_draw()
+                        elif kind == "toggle":
+                            APP_SETTINGS[payload] = not bool(APP_SETTINGS.get(payload, True))
+                            save_settings(APP_SETTINGS)
+                            if payload == "lyrics_on_top":
+                                GtkLayerShell.set_layer(
+                                    self,
+                                    GtkLayerShell.Layer.TOP if APP_SETTINGS[payload] else GtkLayerShell.Layer.BOTTOM,
+                                )
+                            self.queue_draw()
+                        elif kind == "reset":
+                            APP_SETTINGS.clear()
+                            APP_SETTINGS.update(DEFAULT_SETTINGS)
+                            save_settings(APP_SETTINGS)
+                            self.queue_draw()
+                        elif kind == "reload":
+                            APP_SETTINGS["clear_cache_ts"] = int(time.time() * 1000)
+                            save_settings(APP_SETTINGS)
+                        elif kind == "close_settings":
+                            self.settings_mode = False
+                            self.queue_draw()
+                        return True
+                return True
+            if self._hold_tid is not None:
+                GLib.source_remove(self._hold_tid)
+                self._hold_tid = None
+            self._holding = True
+            self._hold_fired = False
+            self._hold_tid = GLib.timeout_add(300, self._on_long_press)
+            self.queue_draw()
+            return True
+        return False
+
+    def update_input_region(self, *_args):
+        if self.bar_open <= 0.05:
+            reg = cairo.Region()
+        else:
+            x, y, w, h = self.cur_pill_rect
+            if w > 0 and h > 0:
+                reg = cairo.Region(cairo.RectangleInt(int(x), int(y), int(w), int(h)))
+            else:
+                reg = cairo.Region()
+        self.input_shape_combine_region(reg)
+        gdk_win = self.get_window()
+        if gdk_win is not None:
+            gdk_win.input_shape_combine_region(reg, 0, 0)
+        return False
+
+    def set_blur_surface(self, surf, mon_w):
+        self.blur_surf = surf
+        self.mon_w = mon_w
+        return False
+
+    def set_state(self, visible, line_text, progress, energy, accent1, accent2, context_prev="", next_lines=None, track_label="", mini_levels=None, context_prevs=None, stops=None, cur_bg="", line_id=None, bg_progress=0.0, line_times=None):
+        self.target_open = 1.0 if visible else 0.0
+        if self.target_open > 0.0 and not self.get_visible():
+            self.show()
+        if not visible and self.expanded:
+            self.expanded = False
+            self.settings_mode = False
+        self.line_progress = max(0.0, min(1.0, progress))
+        self.bg_progress = max(0.0, min(1.0, bg_progress))
+        self.energy = energy
+        if mini_levels:
+            for i in range(min(5, len(mini_levels))):
+                self.mini_bars[i] += (mini_levels[i] - self.mini_bars[i]) * 0.45
+        self.accent_rgb = list(accent1)
+        self.accent_rgb2 = list(accent2)
+        if stops:
+            self.stops = [list(c) for c in stops]
+        self.prev_lines = context_prevs or ["", context_prev]
+        self.next_lines = next_lines or ["", "", ""]
+        self._line_times = list(line_times) if line_times else [None, None, None, None, None]
+        self.track_label = track_label
+        self.is_instrumental = visible and not bool(line_text)
+        line_changed = (line_text != self.cur_line) or (line_id is not None and line_id != self.cur_line_id)
+        if line_changed or cur_bg != self.cur_bg:
+            if line_changed:
+                self.prev_line = context_prev if context_prev else self.cur_line
+                self.line_anim = 0.0
+                self.display_progress = self.line_progress
+                self.display_bg_progress = self.bg_progress
+            self.cur_line = line_text
+            self.cur_line_id = line_id
+            self.cur_bg = cur_bg
+
+    def step_animation(self):
+        changed = False
+        prev_open = self.bar_open
+        if self.target_open > self.bar_open:
+            self.bar_open = min(1.0, self.bar_open + 0.028)
+            changed = True
+        elif self.target_open < self.bar_open:
+            self.bar_open = max(0.0, self.bar_open - 0.032)
+            changed = True
+
+        target_exp = 1.0 if self.expanded else 0.0
+        if target_exp > self.expand_anim:
+            self.expand_anim = min(1.0, self.expand_anim + 0.042)
+            changed = True
+        elif target_exp < self.expand_anim:
+            self.expand_anim = max(0.0, self.expand_anim - 0.048)
+            changed = True
+
+        target_press = 1.0 if self._holding else 0.0
+        if abs(target_press - self._press_anim) > 0.005:
+            self._press_anim += (target_press - self._press_anim) * (0.22 if self._holding else 0.28)
+            changed = True
+        else:
+            self._press_anim = target_press
+
+        if self._pop_impulse > 0.005:
+            self._pop_impulse = max(0.0, self._pop_impulse - 0.045)
+            changed = True
+        else:
+            self._pop_impulse = 0.0
+
+        target_bg = 1.0 if (self.cur_bg and not self.is_instrumental) else 0.0
+        if abs(target_bg - self.bg_anim) > 0.005:
+            self.bg_anim += (target_bg - self.bg_anim) * 0.14
+            changed = True
+        else:
+            self.bg_anim = target_bg
+
+        target_set = 1.0 if (self.settings_mode and self.expanded) else 0.0
+        if abs(target_set - self.settings_anim) > 0.005:
+            self.settings_anim += (target_set - self.settings_anim) * 0.16
+            changed = True
+        else:
+            self.settings_anim = target_set
+
+        tab_map = {"lyrics": 0.0, "eq": 1.0, "wp": 2.0, "style": 3.0}
+        target_tab = tab_map.get(self._settings_tab, 0.0)
+        if abs(target_tab - self._tab_anim) > 0.004:
+            self._tab_anim += (target_tab - self._tab_anim) * 0.16
+            changed = True
+        else:
+            self._tab_anim = target_tab
+
+        if self.settings_anim > 0.01 or self.expand_anim > 0.01:
+            for k, v in list(self._anim_vals.items()):
+                if isinstance(v, tuple):
+                    cur_v, tgt_v = v
+                    if abs(tgt_v - cur_v) > 0.002:
+                        self._anim_vals[k] = (cur_v + (tgt_v - cur_v) * 0.24, tgt_v)
+                        changed = True
+                    elif cur_v != tgt_v:
+                        self._anim_vals[k] = (tgt_v, tgt_v)
+        for ck in ("prev", "play_pause", "next"):
+            cv = self._ctrl_pulse.get(ck, 0.0)
+            if cv > 0.005:
+                self._ctrl_pulse[ck] = max(0.0, cv - 0.065)
+                changed = True
+            elif cv != 0.0:
+                self._ctrl_pulse[ck] = 0.0
+
+        target_embers = 1.0 if (self.is_instrumental or not self.cur_line) else 0.0
+        if abs(target_embers - self.embers_anim) > 0.005:
+            self.embers_anim += (target_embers - self.embers_anim) * 0.12
+            changed = True
+        else:
+            self.embers_anim = target_embers
+
+        smooth_k = max(0.28, min(0.85, float(APP_SETTINGS.get("progress_smooth", 0.35)) * 1.35))
+        diff_p = self.line_progress - self.display_progress
+        if abs(diff_p) > 0.0004:
+            step_p = max(-0.12, min(0.12, diff_p * smooth_k))
+            self.display_progress += step_p
+            changed = True
+        else:
+            self.display_progress = self.line_progress
+
+        diff_bg = self.bg_progress - self.display_bg_progress
+        if abs(diff_bg) > 0.0004:
+            self.display_bg_progress += max(-0.12, min(0.12, diff_bg * smooth_k))
+            changed = True
+        else:
+            self.display_bg_progress = self.bg_progress
+
+        anim_spd = max(0.085, min(0.16, float(APP_SETTINGS.get("line_anim_speed", 0.038)) * 2.2))
+        if self.line_anim < 1.0:
+            self.line_anim = min(1.0, self.line_anim + anim_spd)
+            changed = True
+
+        if self.bar_open > 0.004:
+            changed = True
+        elif prev_open > 0.0:
+            changed = True
+
+        if changed:
+            self.queue_draw()
+        if self.bar_open <= 0.004 and self.target_open == 0.0 and self.get_visible():
+            self.update_input_region()
+            self.hide()
+
+    def draw_rounded_rect(self, cr, x, y, w, h, r):
+        cr.new_sub_path()
+        cr.arc(x + r, y + r, r, math.pi, 1.5 * math.pi)
+        cr.arc(x + w - r, y + r, r, 1.5 * math.pi, 2.0 * math.pi)
+        cr.arc(x + w - r, y + h - r, r, 0.0, 0.5 * math.pi)
+        cr.arc(x + r, y + h - r, r, 0.5 * math.pi, math.pi)
+        cr.close_path()
+
+    def measure_text(self, cr, text, max_w):
+        if not text:
+            return 0
+        layout = PangoCairo.create_layout(cr)
+        layout.set_font_description(self.font_desc)
+        layout.set_width(int(max_w * Pango.SCALE))
+        layout.set_ellipsize(Pango.EllipsizeMode.END)
+        layout.set_text(text, -1)
+        _ink, logical = layout.get_pixel_extents()
+        return logical.width
+
+    def _draw_karaoke_word(self, cr, w_layout, wx, ty, cy, word_p, word_swell, glow_str, glow_k, sung_rgb, alpha):
+        _wink, wlog = w_layout.get_pixel_extents()
+        ww = max(1.0, float(wlog.width))
+        w_cx = wx + ww * 0.5
+        swell_k = max(0.0, float(APP_SETTINGS.get("word_swell", 0.06))) * 0.65
+        sc = 1.0 + swell_k * word_swell
+
+        cr.save()
+        if word_swell > 0.001 and sc != 1.0:
+            cr.translate(w_cx, cy)
+            cr.scale(sc, sc)
+            cr.translate(-w_cx, -cy)
+
+        if word_p < 0.999:
+            cr.set_source_rgba(0.95, 0.96, 0.99, 0.36 * alpha)
+            cr.move_to(wx, ty)
+            PangoCairo.show_layout(cr, w_layout)
+
+        bloom_a = min(1.0, (0.11 * glow_str + 0.16 * word_swell) * glow_k * alpha)
+        feather = min(24.0, max(12.0, ww * 0.6))
+        sweep_x = wx - feather * 0.5 + (ww + feather * 1.5) * word_p
+
+        if sweep_x + feather * 0.5 > wx:
+            sr, sg, sb = sung_rgb
+            if sweep_x - feather >= wx + ww:
+                if bloom_a > 0.015:
+                    cr.set_source_rgba(1.0, 1.0, 1.0, bloom_a)
+                    for ox, oy in ((-1.3, 0), (1.3, 0), (0, -1.3), (0, 1.3)):
+                        cr.move_to(wx + ox, ty + oy)
+                        PangoCairo.show_layout(cr, w_layout)
+                cr.set_source_rgba(sr, sg, sb, alpha)
+                cr.move_to(wx, ty)
+                PangoCairo.show_layout(cr, w_layout)
+            else:
+                cr.save()
+                cr.push_group()
+                if bloom_a > 0.015:
+                    cr.set_source_rgba(1.0, 1.0, 1.0, bloom_a)
+                    for ox, oy in ((-1.3, 0), (1.3, 0), (0, -1.3), (0, 1.3)):
+                        cr.move_to(wx + ox, ty + oy)
+                        PangoCairo.show_layout(cr, w_layout)
+                cr.set_source_rgba(sr, sg, sb, alpha)
+                cr.move_to(wx, ty)
+                PangoCairo.show_layout(cr, w_layout)
+
+                mask = cairo.LinearGradient(sweep_x - feather, 0, sweep_x + feather * 0.5, 0)
+                mask.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 1.0)
+                mask.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0)
+                cr.set_operator(cairo.OPERATOR_DEST_IN)
+                cr.set_source(mask)
+                cr.paint()
+                cr.pop_group_to_source()
+                cr.paint()
+                cr.restore()
+        cr.restore()
+
+    def _draw_karaoke_halo(self, cr, layout, logical, text, text_left, cy, f_idx, progress, glow_str, glow_k, alpha):
+        if glow_str <= 0.02 or progress >= 0.995:
+            return
+        c_fl = min(len(text) - 1, int(f_idx))
+        c_fr = f_idx - c_fl
+        try:
+            hx0 = layout.index_to_pos(len(text[:c_fl].encode("utf-8"))).x / Pango.SCALE - logical.x
+            hx1 = layout.index_to_pos(len(text[:c_fl + 1].encode("utf-8"))).x / Pango.SCALE - logical.x
+            edge_x = text_left + hx0 + (hx1 - hx0) * c_fr
+        except Exception:
+            edge_x = text_left + logical.width * progress
+        halo = cairo.RadialGradient(edge_x, cy, 1.0, edge_x, cy, 20.0)
+        halo.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, min(1.0, 0.26 * glow_str * glow_k * alpha))
+        halo.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0)
+        cr.set_source(halo)
+        cr.arc(edge_x, cy, 20.0, 0, 2.0 * math.pi)
+        cr.fill()
+
+    def draw_karaoke_text(self, cr, text, x_anchor, cy, max_w, alpha, progress, is_current, align=Pango.Alignment.CENTER, font=None, scale=1.0):
+        if not text or alpha <= 0.01:
+            return
+        layout = PangoCairo.create_layout(cr)
+        PangoCairo.context_set_font_options(layout.get_context(), self._smooth_font_opts)
+        layout.set_font_description(font or self.font_desc)
+        layout.set_width(int(max_w * Pango.SCALE))
+        layout.set_ellipsize(Pango.EllipsizeMode.END)
+        layout.set_alignment(align)
+        layout.set_text(text, -1)
+        _ink, logical = layout.get_pixel_extents()
+
+        tx = x_anchor if align == Pango.Alignment.LEFT else (x_anchor - max_w * 0.5)
+        text_left = x_anchor if align == Pango.Alignment.LEFT else (x_anchor - logical.width * 0.5)
+        ty = cy - logical.height * 0.5
+
+        cr.save()
+        if abs(scale - 1.0) > 0.002:
+            pivot_x = text_left if align == Pango.Alignment.LEFT else x_anchor
+            cr.translate(pivot_x, cy)
+            cr.scale(scale, scale)
+            cr.translate(-pivot_x, -cy)
+
+        if not is_current or progress <= 0.005:
+            cr.save()
+            cr.set_source_rgba(0.95, 0.96, 0.99, (0.36 if is_current else 0.72) * alpha)
+            cr.move_to(tx, ty)
+            PangoCairo.show_layout(cr, layout)
+            cr.restore()
+            cr.restore()
+            return
+
+        r_c, g_c, b_c = self.accent_rgb
+        sung_rgb = (min(1.0, r_c * 0.12 + 0.88), min(1.0, g_c * 0.12 + 0.88), min(1.0, b_c * 0.12 + 0.88))
+        glow_str = (progress / 0.15) if progress < 0.15 else (1.0 if progress <= 0.65 else max(0.0, (1.0 - progress) / 0.35))
+        glow_k = max(0.0, float(APP_SETTINGS.get("glow_intensity", 1.0)))
+        n_chars = len(text)
+        f_idx = max(0.0, min(float(n_chars), progress * n_chars))
+
+        if not layout.is_ellipsized() and 0 < n_chars <= 120:
+            w_layout = PangoCairo.create_layout(cr)
+            PangoCairo.context_set_font_options(w_layout.get_context(), self._smooth_font_opts)
+            w_layout.set_font_description(font or self.font_desc)
+            for m in re.finditer(r"\S+", text):
+                ws, we = m.start(), m.end()
+                wx = text_left + (layout.index_to_pos(len(text[:ws].encode("utf-8"))).x / Pango.SCALE - logical.x)
+                w_layout.set_text(m.group(0), -1)
+                word_p = max(0.0, min(1.0, (f_idx - ws) / max(1, we - ws)))
+                swell_p = max(0.0, min(1.0, (f_idx - ws + 2.0) / max(6.0, (we - ws) + 4.0)))
+                word_swell = 0.5 - 0.5 * math.cos(2.0 * math.pi * swell_p) if 0.0 < swell_p < 1.0 else 0.0
+                self._draw_karaoke_word(cr, w_layout, wx, ty, cy, word_p, word_swell, glow_str, glow_k, sung_rgb, alpha)
+            self._draw_karaoke_halo(cr, layout, logical, text, text_left, cy, f_idx, progress, glow_str, glow_k, alpha)
+        else:
+            cr.set_source_rgba(0.95, 0.96, 0.99, 0.36 * alpha)
+            cr.move_to(tx, ty)
+            PangoCairo.show_layout(cr, layout)
+            sweep_w = max(0.0, float(logical.width) * progress)
+            if sweep_w > 0.5:
+                cr.save()
+                cr.rectangle(text_left, ty - 4.0, sweep_w, logical.height + 8.0)
+                cr.clip()
+                cr.set_source_rgba(sung_rgb[0], sung_rgb[1], sung_rgb[2], 0.98 * alpha)
+                cr.move_to(tx, ty)
+                PangoCairo.show_layout(cr, layout)
+                cr.restore()
+        cr.restore()
+
+    def draw_embers(self, cr, cx, cy, alpha):
+        """Smooth breathing/floating dots that settle gently as each third fills (no snap)."""
+        if alpha <= 0.01:
+            return
+        t = time.monotonic()
+        p = max(0.0, min(0.99, self.display_progress))
+        for idx, offset_x in enumerate((-18.0, 0.0, 18.0)):
+            seg_start = idx / 3.0
+            seg_end = (idx + 1) / 3.0
+            raw_lit = max(0.0, min(1.0, (p - seg_start) / (seg_end - seg_start)))
+            lit = raw_lit * raw_lit * (3.0 - 2.0 * raw_lit)
+
+            # Wave amplitude smoothly decays to 0 as lit -> 1
+            settle = 1.0 - lit
+            e_spd = max(0.5, float(APP_SETTINGS.get("embers_speed", 2.5)))
+            wave = math.sin(t * e_spd - idx * 0.85)
+            dy = -2.2 * wave * settle
+            rad = 4.0 + 0.9 * lit + 0.35 * (0.5 + 0.5 * wave) * settle
+            dot_alpha = (0.34 + 0.62 * lit + 0.12 * (0.5 + 0.5 * wave) * settle) * alpha
+
+            if lit > 0.05:
+                glow = cairo.RadialGradient(cx + offset_x, cy + dy, rad * 0.4, cx + offset_x, cy + dy, rad * 2.2)
+                glow.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.34 * lit * alpha)
+                glow.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0)
+                cr.set_source(glow)
+                cr.arc(cx + offset_x, cy + dy, rad * 2.2, 0, 2.0 * math.pi)
+                cr.fill()
+
+            cr.set_source_rgba(0.96, 0.97, 0.99, min(1.0, dot_alpha))
+            cr.arc(cx + offset_x, cy + dy, rad, 0, 2.0 * math.pi)
+            cr.fill()
+
+    def draw_sub_text(self, cr, text, x_anchor, cy, max_w, alpha, font=None, color=(0.94, 0.95, 0.98), align=Pango.Alignment.CENTER, scale=1.0):
+        if not text or alpha <= 0.01:
+            return
+        layout = PangoCairo.create_layout(cr)
+        layout.set_font_description(font or self.sub_font_desc)
+        layout.set_width(int(max_w * Pango.SCALE))
+        layout.set_ellipsize(Pango.EllipsizeMode.END)
+        layout.set_alignment(align)
+        layout.set_text(text, -1)
+        _ink, logical = layout.get_pixel_extents()
+        tx = x_anchor if align == Pango.Alignment.LEFT else (x_anchor - max_w * 0.5)
+        cr.save()
+        if abs(scale - 1.0) > 0.002:
+            cr.translate(x_anchor, cy)
+            cr.scale(scale, scale)
+            cr.translate(-x_anchor, -cy)
+        cr.set_source_rgba(color[0], color[1], color[2], alpha)
+        cr.move_to(tx, cy - logical.height * 0.5)
+        PangoCairo.show_layout(cr, layout)
+        cr.restore()
+
+    def _anim_val(self, akey, target):
+        cur = self._anim_vals.get(akey, (target, target))[0]
+        self._anim_vals[akey] = (cur, target)
+        return cur
+
+    def _draw_settings_tabs(self, cr, x0, y, inner_w, sa, alpha):
+        r_c, g_c, b_c = self.accent_rgb
+        tab_defs = (("lyrics", "Лирика"), ("eq", "Эквалайзер"), ("wp", "Обои"), ("style", "Стиль"))
+        gap = 6.0
+        tab_w = (inner_w - gap * (len(tab_defs) - 1)) / len(tab_defs)
+        ind_x = x0 + self._tab_anim * (tab_w + gap)
+        cr.set_source_rgba(r_c, g_c, b_c, 0.24 * sa * alpha)
+        self.draw_rounded_rect(cr, ind_x, y, tab_w, 24.0, 8.0)
+        cr.fill()
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.22 * sa * alpha)
+        cr.set_line_width(1.0)
+        self.draw_rounded_rect(cr, ind_x, y, tab_w, 24.0, 8.0)
+        cr.stroke()
+
+        for ti, (tkey, tlabel) in enumerate(tab_defs):
+            tx = x0 + ti * (tab_w + gap)
+            active_t = max(0.0, 1.0 - abs(self._tab_anim - ti))
+            if self._hover_key == tkey and active_t < 0.5:
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.07 * sa * alpha)
+                self.draw_rounded_rect(cr, tx, y, tab_w, 24.0, 8.0)
+                cr.fill()
+            self.draw_sub_text(
+                cr, tlabel, tx + tab_w * 0.5, y + 12.0, tab_w - 6.0,
+                (0.58 + 0.38 * active_t) * sa * alpha, font=self.meta_font_desc, color=(0.96, 0.97, 1.0),
+            )
+            self._setting_hitboxes.append(("tab", (tx, y, tab_w, 24.0), tkey))
+
+    def _draw_settings_selector(self, cr, bx0, ty_cur, inner_w, items, active_val, anim_key, hit_kind, gap, tab_alpha, is_interactive):
+        r_c, g_c, b_c = self.accent_rgb
+        cw = (inner_w - gap * (len(items) - 1)) / len(items)
+        idx = next((i for i, it in enumerate(items) if it[0] == active_val), 0)
+        pos = self._anim_val(anim_key, float(idx))
+        ix = bx0 + pos * (cw + gap)
+        cr.set_source_rgba(r_c, g_c, b_c, 0.22 * tab_alpha)
+        self.draw_rounded_rect(cr, ix, ty_cur, cw, 24.0, 8.0)
+        cr.fill()
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.24 * tab_alpha)
+        cr.set_line_width(1.0)
+        self.draw_rounded_rect(cr, ix, ty_cur, cw, 24.0, 8.0)
+        cr.stroke()
+        for i, (key, label) in enumerate(items):
+            sx = bx0 + i * (cw + gap)
+            on = active_val == key
+            if not on:
+                cr.set_source_rgba(1.0, 1.0, 1.0, (0.11 if self._hover_key == key else 0.05) * tab_alpha)
+                self.draw_rounded_rect(cr, sx, ty_cur, cw, 24.0, 8.0)
+                cr.fill()
+            self.draw_sub_text(
+                cr, label, sx + cw * 0.5, ty_cur + 12.0, cw - 2.0,
+                (0.96 if on else 0.62) * tab_alpha, font=self.meta_font_desc, color=(0.96, 0.97, 1.0),
+            )
+            if is_interactive:
+                self._setting_hitboxes.append((hit_kind, (sx, ty_cur, cw, 24.0), key))
+
+    def _draw_settings_sliders(self, cr, bx0, ty_cur, inner_w, sliders, sa, tab_alpha, is_interactive):
+        r_c, g_c, b_c = self.accent_rgb
+        bar_w = 144.0
+        bar_x = bx0 + inner_w - bar_w - 64.0
+        for idx_s, (key, label, lo, hi, step, is_int, fmt) in enumerate(sliders):
+            row_y = ty_cur + (1.0 - sa) * (8.0 + idx_s * 3.5)
+            is_hov = (self._hover_key == key) or (self._drag_slider is not None and self._drag_slider[6] == key)
+            hov_a = self._anim_val(f"hov_{key}", 1.0 if is_hov else 0.0)
+            val = float(APP_SETTINGS.get(key, DEFAULT_SETTINGS[key]))
+            frac = self._anim_val(f"sl_{key}", max(0.0, min(1.0, (val - lo) / max(1e-6, hi - lo))))
+            self.draw_sub_text(cr, label, bx0, row_y + 10.0, 145.0, (0.80 + 0.15 * hov_a) * tab_alpha, font=self.meta_font_desc, color=(0.95, 0.96, 0.99), align=Pango.Alignment.LEFT)
+            self.draw_sub_text(cr, fmt(val), bx0 + inner_w - 56.0, row_y + 10.0, 56.0, (0.72 + 0.24 * hov_a) * tab_alpha, font=self.meta_font_desc, color=(r_c, g_c, b_c), align=Pango.Alignment.LEFT)
+            by = row_y + 8.0
+            cr.set_source_rgba(1.0, 1.0, 1.0, (0.13 + 0.07 * hov_a) * tab_alpha)
+            self.draw_rounded_rect(cr, bar_x, by, bar_w, 4.0, 2.0)
+            cr.fill()
+            if frac > 0.01:
+                cr.set_source_rgba(r_c, g_c, b_c, (0.80 + 0.16 * hov_a) * tab_alpha)
+                self.draw_rounded_rect(cr, bar_x, by, max(4.0, bar_w * frac), 4.0, 2.0)
+                cr.fill()
+            kx = bar_x + bar_w * frac
+            if hov_a > 0.02:
+                kg = cairo.RadialGradient(kx, by + 2.0, 2.0, kx, by + 2.0, 11.0)
+                kg.add_color_stop_rgba(0.0, r_c, g_c, b_c, 0.40 * hov_a * tab_alpha)
+                kg.add_color_stop_rgba(1.0, r_c, g_c, b_c, 0.0)
+                cr.set_source(kg)
+                cr.arc(kx, by + 2.0, 11.0, 0, 2.0 * math.pi)
+                cr.fill()
+            cr.set_source_rgba(0.98, 0.98, 1.0, 0.96 * tab_alpha)
+            cr.arc(kx, by + 2.0, 5.0 + 1.2 * hov_a, 0, 2.0 * math.pi)
+            cr.fill()
+            if is_interactive:
+                self._setting_hitboxes.append(("slider", (bar_x - 8.0, row_y, bar_w + 16.0, 22.0), (bar_x, bar_w, lo, hi, step, is_int, key)))
+            ty_cur += 28.0
+        return ty_cur
+
+    def _draw_settings_toggles(self, cr, bx0, t_y, inner_w, toggles, tab_alpha, is_interactive):
+        r_c, g_c, b_c = self.accent_rgb
+        tw_chip = (inner_w - 8.0 * (len(toggles) - 1)) / max(1, len(toggles))
+        for ti, (key, label) in enumerate(toggles):
+            tx = bx0 + ti * (tw_chip + 8.0)
+            on_a = self._anim_val(f"tg_{key}", 1.0 if APP_SETTINGS.get(key, DEFAULT_SETTINGS[key]) else 0.0)
+            hov_a = self._anim_val(f"hov_{key}", 1.0 if self._hover_key == key else 0.0)
+            cr.set_source_rgba(1.0 + (r_c - 1.0) * on_a, 1.0 + (g_c - 1.0) * on_a, 1.0 + (b_c - 1.0) * on_a, ((0.06 + 0.06 * hov_a) + (0.14 + 0.04 * hov_a) * on_a) * tab_alpha)
+            self.draw_rounded_rect(cr, tx, t_y, tw_chip, 26.0, 9.0)
+            cr.fill()
+            cr.set_source_rgba(1.0, 1.0, 1.0, (0.10 + 0.08 * hov_a + 0.22 * on_a) * tab_alpha)
+            cr.set_line_width(1.0)
+            self.draw_rounded_rect(cr, tx, t_y, tw_chip, 26.0, 9.0)
+            cr.stroke()
+            self.draw_sub_text(cr, label, tx + tw_chip * 0.5, t_y + 13.0, tw_chip - 10.0, (0.62 + 0.34 * on_a) * tab_alpha, font=self.meta_font_desc, color=(0.96, 0.97, 1.0))
+            if is_interactive:
+                self._setting_hitboxes.append(("toggle", (tx, t_y, tw_chip, 26.0), key))
+
+    def _get_wp_thumb(self, fname):
+        if fname in self._wp_thumbs:
+            return self._wp_thumbs[fname]
+        if fname in self._wp_thumbs_loading:
+            return None
+        self._wp_thumbs_loading.add(fname)
+
+        def load_thumb():
+            try:
+                fpath = os.path.join(WALLPAPER_DIR, fname)
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(fpath, 72, 40, False)
+                if pb is not None:
+                    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 72, 40)
+                    tcr = cairo.Context(surf)
+                    Gdk.cairo_set_source_pixbuf(tcr, pb, 0, 0)
+                    tcr.paint()
+                    GLib.idle_add(self._store_wp_thumb, fname, surf)
+            except Exception:
+                pass
+
+        threading.Thread(target=load_thumb, daemon=True).start()
+        return None
+
+    def _store_wp_thumb(self, fname, surf):
+        self._wp_thumbs[fname] = surf
+        self._wp_thumbs_loading.discard(fname)
+        self.queue_draw()
+        return False
+
+    def _draw_wp_picker(self, cr, bx0, ty_cur, inner_w, tab_alpha, is_interactive):
+        r_c, g_c, b_c = self.accent_rgb
+        po = self.parent_overlay
+        files = po.get_wallpaper_list() if po is not None else []
+        cur_name = po.current_wp_name if po is not None else ""
+
+        btn_w, act_w, gap, th_h = 24.0, 28.0, 6.0, 38.0
+        n_vis = 4
+        strip_w = inner_w - (btn_w * 2 + act_w * 2 + gap * 4)
+        th_w = (strip_w - gap * (n_vis - 1)) / n_vis
+
+        # Left scroll arrow
+        for act, lbl, ax, aw in (
+            ("scroll_prev", "◀", bx0, btn_w),
+            ("scroll_next", "▶", bx0 + btn_w + gap + strip_w + gap, btn_w),
+            ("rand", "🎲", bx0 + btn_w * 2 + strip_w + gap * 3, act_w),
+            ("file", "+", bx0 + btn_w * 2 + strip_w + act_w + gap * 4, act_w),
+        ):
+            hov_a = self._anim_val(f"hov_wp_{act}", 1.0 if self._hover_key == f"wp_{act}" else 0.0)
+            is_add = act == "file"
+            cr.set_source_rgba(r_c if is_add else 1.0, g_c if is_add else 1.0, b_c if is_add else 1.0, ((0.20 + 0.12 * hov_a) if is_add else (0.07 + 0.08 * hov_a)) * tab_alpha)
+            self.draw_rounded_rect(cr, ax, ty_cur, aw, th_h, 8.0)
+            cr.fill()
+            cr.set_source_rgba(1.0, 1.0, 1.0, (0.14 + 0.12 * hov_a) * tab_alpha)
+            cr.set_line_width(1.0)
+            self.draw_rounded_rect(cr, ax, ty_cur, aw, th_h, 8.0)
+            cr.stroke()
+            self.draw_sub_text(cr, lbl, ax + aw * 0.5, ty_cur + th_h * 0.5, aw - 4.0, 0.90 * tab_alpha, font=self.meta_font_desc, color=(0.96, 0.97, 1.0))
+            if is_interactive:
+                self._setting_hitboxes.append(("wp_nav", (ax, ty_cur, aw, th_h), act))
+
+        tx0 = bx0 + btn_w + gap
+        if not files:
+            self.draw_sub_text(cr, "Нет обоев в папке", tx0 + strip_w * 0.5, ty_cur + th_h * 0.5, strip_w, 0.55 * tab_alpha, font=self.meta_font_desc)
+            return
+
+        base_i = self._wp_scroll % len(files)
+        for slot in range(min(n_vis, len(files))):
+            fname = files[(base_i + slot) % len(files)]
+            tx = tx0 + slot * (th_w + gap)
+            is_cur = fname == cur_name
+            is_hov = self._hover_key == ("pick", fname)
+            hov_a = self._anim_val(f"hov_th_{slot}", 1.0 if is_hov else 0.0)
+            cur_a = self._anim_val(f"cur_th_{slot}", 1.0 if is_cur else 0.0)
+            sc = 1.0 + 0.04 * hov_a + 0.03 * cur_a
+
+            cr.save()
+            if sc > 1.001:
+                tcx, tcy = tx + th_w * 0.5, ty_cur + th_h * 0.5
+                cr.translate(tcx, tcy)
+                cr.scale(sc, sc)
+                cr.translate(-tcx, -tcy)
+
+            self.draw_rounded_rect(cr, tx, ty_cur, th_w, th_h, 8.0)
+            surf = self._get_wp_thumb(fname)
+            if surf is not None:
+                cr.save()
+                cr.clip_preserve()
+                cr.translate(tx, ty_cur)
+                cr.scale(th_w / 72.0, th_h / 40.0)
+                cr.set_source_surface(surf, 0, 0)
+                cr.paint_with_alpha((0.78 + 0.22 * max(hov_a, cur_a)) * tab_alpha)
+                cr.restore()
+            else:
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.08 * tab_alpha)
+                cr.fill_preserve()
+
+            cr.set_source_rgba(
+                1.0 + (r_c - 1.0) * cur_a, 1.0 + (g_c - 1.0) * cur_a, 1.0 + (b_c - 1.0) * cur_a,
+                (0.18 + 0.35 * hov_a + 0.72 * cur_a) * tab_alpha,
+            )
+            cr.set_line_width(2.0 if cur_a > 0.3 else 1.0)
+            cr.stroke()
+            cr.restore()
+
+            if is_interactive:
+                self._setting_hitboxes.append(("wp_nav", (tx, ty_cur, th_w, th_h), ("pick", fname)))
+
+    def _draw_settings_tab_body(self, cr, x0, y, inner_w, tab_name, tab_alpha, slide_x, sa):
+        if tab_alpha <= 0.02:
+            return
+        ty_cur, is_interactive, bx0 = y, tab_alpha > 0.5, x0 + slide_x
+        if tab_name == "eq":
+            styles = [("bars", "Столбики"), ("wave", "Волна"), ("capsules", "Капсулы"), ("dots", "Точки")]
+            self._draw_settings_selector(cr, bx0, ty_cur, inner_w, styles, APP_SETTINGS.get("eq_style", "bars"), "eq_style_pos", "eq_style", 6.0, tab_alpha, is_interactive)
+            ty_cur += 32.0
+            sliders = [("eq_height", "Высота", 80, 340, 10, True, lambda v: f"{int(round(v))} px"), ("eq_bars", "Полосы", 24, 72, 4, True, lambda v: f"{int(round(v))}"), ("eq_smooth", "Плавность", 0.08, 0.65, 0.02, False, lambda v: f"{v:.2f}"), ("eq_gap", "Промежуток", 0.10, 0.65, 0.03, False, lambda v: f"{int(round(v * 100))}%")]
+            toggles = [("show_bottom_cava", "Нижний эквалайзер")] + ([("show_secondary_cava", "Второй монитор")] if self.has_secondary_mon else [])
+        elif tab_name == "wp":
+            modes = [("random", "Авто"), ("parallax", "Слайд"), ("parallax_up", "Вверх"), ("keynote_zoom", "Зум"), ("fade", "Фейд"), ("p3_wipe", "P3"), ("p5_cut", "P5")]
+            self._draw_settings_selector(cr, bx0, ty_cur, inner_w, modes, APP_SETTINGS.get("wp_trans_mode", "random"), "wp_mode_pos", "wp_mode", 4.0, tab_alpha, is_interactive)
+            ty_cur += 34.0
+            ty_cur = self._draw_settings_sliders(cr, bx0, ty_cur, inner_w, [("wp_trans_ms", "Длительность", 120, 2500, 40, True, lambda v: f"{int(round(v))} мс")], sa, tab_alpha, is_interactive)
+            ty_cur += 4.0
+            self._draw_wp_picker(cr, bx0, ty_cur, inner_w, tab_alpha, is_interactive)
+            ty_cur += 44.0
+            self._draw_settings_toggles(cr, bx0, ty_cur + 4.0 + (1.0 - sa) * 16.0, inner_w, [("wp_enabled", "Смена обоев под трек")], tab_alpha, is_interactive)
+            return
+        elif tab_name == "style":
+            styles = [("glass", "Стекло"), ("neon", "Неон"), ("minimal", "Минимал"), ("oled", "OLED")]
+            self._draw_settings_selector(cr, bx0, ty_cur, inner_w, styles, APP_SETTINGS.get("pill_style", "glass"), "pill_style_pos", "pill_style", 6.0, tab_alpha, is_interactive)
+            ty_cur += 32.0
+            sliders = [("pill_opacity", "Прозрачность", 0.35, 1.0, 0.03, False, lambda v: f"{int(round(v * 100))}%"), ("pill_radius", "Радиус углов", 6, 22, 1, True, lambda v: f"{int(round(v))} px"), ("pill_max_width", "Ширина пилюли", 520, 1280, 20, True, lambda v: f"{int(round(v))} px"), ("pill_y_offset", "Отступ сверху", 0, 60, 1, True, lambda v: f"{int(round(v))} px")]
+            toggles = [("show_mini_wave", "Мини-эквалайзер"), ("codium_doki_sync", f"Тема {_detect_ide_env()['label']}")]
+        else:
+            sliders = [("sync_offset_ms", "Синхронизация", -500, 500, 10, True, lambda v: f"{int(round(v)):+d} мс"), ("progress_smooth", "Плавность", 0.05, 0.35, 0.01, False, lambda v: f"{v:.2f}"), ("word_swell", "Растяжение слов", 0.0, 0.12, 0.005, False, lambda v: f"+{v * 100:.1f}%"), ("glow_intensity", "Свечение", 0.0, 2.0, 0.05, False, lambda v: f"{int(round(v * 100))}%")]
+            toggles = [("show_embers", "Точки в паузах"), ("lyrics_on_top", "Поверх окон"), ("use_lyricsplus", "Пословный режим")]
+
+        ty_cur = self._draw_settings_sliders(cr, bx0, ty_cur, inner_w, sliders, sa, tab_alpha, is_interactive)
+        if tab_name == "lyrics":
+            ty_cur += 4.0
+        self._draw_settings_toggles(cr, bx0, ty_cur + 4.0 + (1.0 - sa) * 16.0, inner_w, toggles, tab_alpha, is_interactive)
+
+    def draw_inline_settings(self, cr, pill_x, pill_y, pill_w, pill_h, alpha):
+        self._setting_hitboxes = []
+        if alpha <= 0.02:
+            return
+        sa = ease_in_out_cubic(self.settings_anim)
+        r_c, g_c, b_c = self.accent_rgb
+        x0, inner_w, cx_pill, y = pill_x + 22.0, pill_w - 44.0, pill_x + pill_w * 0.5, pill_y + 22.0
+
+        if self.cur_line and not self.is_instrumental:
+            self.draw_karaoke_text(cr, self.cur_line, cx_pill, y, inner_w, sa * alpha, self.display_progress, True, align=Pango.Alignment.CENTER, font=self.font_desc)
+        else:
+            self.draw_embers(cr, cx_pill, y, sa * alpha)
+
+        y += 18.0
+        div = cairo.LinearGradient(x0, y, x0 + inner_w, y)
+        div.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.0)
+        div.add_color_stop_rgba(0.5, 1.0, 1.0, 1.0, 0.16 * sa * alpha)
+        div.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0)
+        cr.set_source(div)
+        cr.set_line_width(1.0)
+        cr.move_to(x0, y)
+        cr.line_to(x0 + inner_w, y)
+        cr.stroke()
+        y += 10.0
+
+        self._draw_settings_tabs(cr, x0, y, inner_w, sa, alpha)
+        y += 32.0
+        for ti, tname in enumerate(("lyrics", "eq", "wp", "style")):
+            self._draw_settings_tab_body(cr, x0, y, inner_w, tname, max(0.0, 1.0 - abs(self._tab_anim - ti)) * sa * alpha, (ti - self._tab_anim) * 22.0, sa)
+
+        y += 4.0 * 28.0 + 32.0 + 4.0 + 38.0
+        aw = (inner_w - 16.0) / 3.0
+        a_y = y + 2.0 + (1.0 - sa) * 20.0
+        for ai, (kind, label) in enumerate((("reset", "Сброс"), ("reload", "Обновить текст"), ("close_settings", "Готово"))):
+            ax = x0 + ai * (aw + 8.0)
+            is_done = kind == "close_settings"
+            hov_a = self._anim_val(f"hov_{kind}", 1.0 if self._hover_key == kind else 0.0)
+            cr.set_source_rgba(r_c if is_done else 1.0, g_c if is_done else 1.0, b_c if is_done else 1.0, ((0.22 + 0.10 * hov_a) if is_done else (0.07 + 0.07 * hov_a)) * sa * alpha)
+            self.draw_rounded_rect(cr, ax, a_y, aw, 27.0, 9.0)
+            cr.fill()
+            self.draw_sub_text(cr, label, ax + aw * 0.5, a_y + 13.5, aw - 8.0, 0.92 * sa * alpha, font=self.meta_font_desc, color=(0.96, 0.97, 1.0))
+            self._setting_hitboxes.append((kind, (ax, a_y, aw, 27.0), None))
+    def on_draw(self, widget, cr):
+        cr.save()
+        cr.set_operator(cairo.OPERATOR_CLEAR)
+        cr.paint()
+        cr.restore()
+
+        if self.bar_open <= 0.004:
+            return False
+
+        w = widget.get_allocated_width()
+        exp = ease_in_out_cubic(self.expand_anim)
+        max_tw = w - 80
+
+        max_pw = max(400.0, float(APP_SETTINGS.get("pill_max_width", 920)))
+        if self.settings_anim > 0.05 and exp > 0.05:
+            target_pw = min(w - 32, 460.0)
+        elif exp > 0.05:
+            target_pw = min(w - 32, max_pw, 560.0)
+        elif self.is_instrumental or not self.cur_line:
+            target_pw = 96.0
+        else:
+            tw = self.measure_text(cr, self.cur_line, max_tw)
+            if self.cur_bg:
+                tw = max(tw, self.measure_text(cr, self.cur_bg, max_tw))
+            target_pw = max(210.0, min(w - 24, max_pw, tw + 74.0))
+
+        w_spd = 0.095 if target_pw > self.cur_pill_w else 0.055
+        self.cur_pill_w += (target_pw - self.cur_pill_w) * w_spd
+
+        open_p = ease_in_out_cubic(self.bar_open)
+        press_p = ease_in_out_cubic(self._press_anim)
+        bounce = math.sin(self._pop_impulse * math.pi * 1.6) * self._pop_impulse * 0.055 if self._pop_impulse > 0.005 else 0.0
+        pill_w = self.cur_pill_w * (1.0 + 0.045 * press_p + bounce)
+        compact_h = 34.0 + 15.0 * self.bg_anim
+        target_ph = 278.0 + 50.0 * ease_in_out_cubic(self.settings_anim)
+        pill_h = (compact_h + (target_ph - compact_h) * exp) * (1.0 - 0.04 * press_p + bounce * 0.85)
+        base_r = float(APP_SETTINGS.get("pill_radius", 12))
+        pill_r = base_r + 4.0 * exp + 2.0 * press_p
+        pill_x = (w - pill_w) * 0.5
+        y_off = float(APP_SETTINGS.get("pill_y_offset", 6))
+        pill_y = -46.0 + (46.0 + y_off) * open_p + 1.5 * press_p
+        alpha = open_p
+
+        self.cur_pill_rect = (pill_x, pill_y, pill_w, pill_h)
+        self.update_input_region()
+
+        r_c, g_c, b_c = self.accent_rgb
+        r2, g2, b2 = self.accent_rgb2
+        s0, s1, s2 = (self.stops + [self.accent_rgb] * 3)[:3]
+        t_now = time.monotonic()
+
+        cr.save()
+        self.draw_rounded_rect(cr, pill_x, pill_y, pill_w, pill_h, pill_r)
+
+        p_style = APP_SETTINGS.get("pill_style", "glass")
+        p_op = max(0.30, min(1.0, float(APP_SETTINGS.get("pill_opacity", 0.78))))
+
+        if p_style == "oled":
+            cr.set_source_rgba(0.0, 0.0, 0.0, min(0.98, p_op + 0.06 * exp) * alpha)
+            cr.fill_preserve()
+        elif self.blur_surf is not None:
+            cr.save()
+            cr.clip_preserve()
+            win_x = (self.mon_w - w) * 0.5
+            cr.set_source_surface(self.blur_surf, -win_x, -34.0)
+            cr.get_source().set_extend(cairo.EXTEND_PAD)
+            cr.paint_with_alpha(alpha * (0.45 if p_style == "minimal" else 1.0))
+            tint_a = (p_op * 0.72 + 0.22 * exp) * alpha
+            cr.set_source_rgba(0.04, 0.04, 0.07, min(0.96, tint_a))
+            cr.paint()
+            cr.restore()
+        else:
+            cr.set_source_rgba(0.08 + r_c * 0.08, 0.08 + g_c * 0.08, 0.11 + b_c * 0.09, min(0.96, p_op + 0.12 * exp) * alpha)
+            cr.fill_preserve()
+
+        blob_mult = 1.45 if p_style == "neon" else (0.35 if p_style in ("minimal", "oled") else 1.0)
+        cr.save()
+        cr.clip_preserve()
+        blob_a = (0.14 + 0.24 * exp + min(0.14, self.energy * 0.20)) * blob_mult * alpha
+        for idx_b, (col, fx, fy, spd, rad_k) in enumerate((
+            (s0, 0.25, 0.30, 0.45, 0.65),
+            (s1, 0.78, 0.65, 0.35, 0.70),
+            (s2, 0.50, 0.85, 0.55, 0.55),
+        )):
+            bx = pill_x + pill_w * (fx + 0.14 * math.sin(t_now * spd + idx_b * 2.1))
+            by = pill_y + pill_h * (fy + 0.12 * math.cos(t_now * (spd * 0.8) + idx_b * 1.7))
+            brad = max(pill_w, pill_h) * rad_k
+            grad = cairo.RadialGradient(bx, by, 4.0, bx, by, brad)
+            grad.add_color_stop_rgba(0.0, col[0], col[1], col[2], min(0.85, blob_a))
+            grad.add_color_stop_rgba(0.6, col[0], col[1], col[2], min(0.50, blob_a * 0.35))
+            grad.add_color_stop_rgba(1.0, col[0], col[1], col[2], 0.0)
+            cr.set_source(grad)
+            cr.paint()
+        cr.restore()
+
+        edge_mult = (1.8 if p_style == "neon" else (0.55 if p_style == "minimal" else 1.0)) + 1.4 * press_p + 1.2 * self._pop_impulse
+        edge = cairo.LinearGradient(pill_x, pill_y, pill_x + pill_w, pill_y + pill_h)
+        edge.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, min(0.85, 0.20 * edge_mult) * alpha)
+        edge.add_color_stop_rgba(0.5, r_c, g_c, b_c, min(0.95, 0.22 * edge_mult) * alpha)
+        edge.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, min(0.75, 0.12 * edge_mult) * alpha)
+        cr.set_source(edge)
+        cr.set_line_width((1.4 if p_style == "neon" else 1.0) + 0.8 * press_p)
+        cr.stroke()
+
+        self.draw_rounded_rect(cr, pill_x + 8, pill_y + 2, pill_w - 16, pill_h - 4, max(8.0, pill_r - 2))
+        cr.clip()
+
+        lp = ease_in_out_cubic(self.line_anim)
+        has_wave = APP_SETTINGS.get("show_mini_wave", True) and (not self.is_instrumental) and bool(self.cur_line) and exp <= 0.05
+        wave_pad = 14.0 if has_wave else 0.0
+        cx = w * 0.5 + wave_pad * 0.5
+        cy = pill_y + 17.0 + 92.0 * exp
+        cur_max_tw = max(120.0, target_pw - (52.0 if has_wave else 48.0))
+        text_vis = 1.0 - self.embers_anim
+
+        # Mini Dynamic-Island equalizer wave on the left in compact lyric mode
+        if has_wave and text_vis > 0.01:
+            wx0 = pill_x + 14.0
+            for bi, bv in enumerate(self.mini_bars):
+                bh = max(3.0, min(16.0, 3.0 + bv * 16.0))
+                bx = wx0 + bi * 4.2
+                by = cy - bh * 0.5
+                cr.set_source_rgba(r_c, g_c, b_c, (0.65 + 0.35 * bv) * text_vis * alpha * (1.0 - exp))
+                self.draw_rounded_rect(cr, bx, by, 2.4, bh, 1.2)
+                cr.fill()
+
+        # Spicy Lyrics Scale + YOffset curves on active line
+        p_s = self.display_progress
+        target_scale = 0.97 + 0.05 * math.sin(min(1.0, p_s) * math.pi * 0.85)
+        active_scale = (0.96 + (target_scale - 0.96) * lp) if exp > 0.02 else 1.0
+        active_ylift = ((1.0 - p_s) * 1.5 - math.sin(p_s * math.pi) * 2.5) if exp > 0.02 else 0.0
+
+        self._lyric_hitboxes = []
+        if exp > 0.02 and (1.0 - self.settings_anim) > 0.02:
+            exp_a = exp * (1.0 - self.settings_anim)
+            exp_tw = pill_w - 52.0
+            bg_push = 16.0 * self.bg_anim
+            if self.track_label:
+                tl_col = (r_c * 0.5 + 0.48, g_c * 0.5 + 0.48, b_c * 0.5 + 0.48)
+                self.draw_sub_text(cr, self.track_label, cx, pill_y + 18.0, exp_tw, 0.80 * exp_a * alpha, self.meta_font_desc, tl_col)
+            gx, gy = pill_x + pill_w - 34.0, pill_y + 8.0
+            self._gear_rect = (gx - 4.0, gy - 4.0, 28.0, 28.0)
+            self.draw_sub_text(cr, "⚙", gx + 10.0, gy + 10.0, 22.0, 0.72 * exp_a * alpha, self.meta_font_desc, (0.94, 0.95, 0.99))
+            scroll_dy = (1.0 - lp) * 31.0
+            p2 = self.prev_lines[0] if len(self.prev_lines) > 1 else ""
+            p1 = self.prev_lines[1] if len(self.prev_lines) > 1 else self.prev_line
+            ctx_slots = [
+                (0, p2, cy - 62.0 + scroll_dy, (0.55 - 0.20 * lp), 0.88 - 0.04 * lp),
+                (1, p1, cy - 31.0 + scroll_dy, (0.95 - 0.40 * lp), 1.01 - 0.13 * lp),
+                (2, self.next_lines[0] if len(self.next_lines) > 0 else "", cy + 31.0 + bg_push + scroll_dy, (0.36 + 0.24 * lp), 0.84 + 0.04 * lp),
+                (3, self.next_lines[1] if len(self.next_lines) > 1 else "", cy + 62.0 + bg_push + scroll_dy, (0.20 + 0.20 * lp), 0.82 + 0.02 * lp),
+                (4, self.next_lines[2] if len(self.next_lines) > 2 else "", cy + 93.0 + bg_push + scroll_dy, 0.24 * lp, 0.82),
+            ]
+            can_pick = (1.0 - self.settings_anim) > 0.5 and exp > 0.5
+            for slot_i, ltxt, ly, la, lsc in ctx_slots:
+                if not ltxt:
+                    continue
+                lt = self._line_times[slot_i] if slot_i < len(self._line_times) else None
+                is_hov = can_pick and (self._hover_lyric_idx == slot_i) and (lt is not None)
+                if is_hov:
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.09 * exp_a * alpha)
+                    self.draw_rounded_rect(cr, pill_x + 18.0, ly - 13.0, pill_w - 36.0, 26.0, 8.0)
+                    cr.fill()
+                self.draw_sub_text(cr, ltxt, cx, ly, exp_tw, min(0.98, la + (0.28 if is_hov else 0.0)) * exp_a * alpha, font=self.exp_font_desc, scale=lsc)
+                if can_pick and lt is not None:
+                    self._lyric_hitboxes.append((slot_i, (pill_x + 18.0, ly - 13.0, pill_w - 36.0, 26.0), lt))
+        else:
+            self._gear_rect = None
+
+        if self.settings_anim > 0.02:
+            self.draw_inline_settings(cr, pill_x, pill_y, pill_w, pill_h, self.settings_anim * alpha)
+
+        lyr_vis = 1.0 - self.settings_anim
+        if self.embers_anim > 0.01 and lyr_vis > 0.01 and APP_SETTINGS.get("show_embers", True):
+            self.draw_embers(cr, cx, cy, self.embers_anim * lyr_vis * alpha)
+        text_vis = (1.0 - self.embers_anim) * lyr_vis
+        if self.cur_line and text_vis > 0.01:
+            if exp <= 0.02 and self.prev_line and lp < 0.99:
+                self.draw_karaoke_text(cr, self.prev_line, cx, cy - lp * 13.0, cur_max_tw, (1.0 - lp) * text_vis * alpha, 1.0, True)
+            if exp > 0.02:
+                line_y = cy + (1.0 - lp) * 24.0 + active_ylift * lp
+                line_a = (0.42 + 0.58 * lp) * text_vis * alpha
+                cur_scale = 0.88 + (active_scale - 0.88) * lp
+                self.draw_karaoke_text(cr, self.cur_line, cx, line_y, pill_w - 52.0, line_a, self.display_progress, True, align=Pango.Alignment.CENTER, font=self.exp_font_desc, scale=cur_scale)
+                if self.cur_bg and self.bg_anim > 0.02:
+                    self.draw_karaoke_text(cr, self.cur_bg, cx, line_y + 20.0, pill_w - 64.0, 0.72 * line_a * self.bg_anim, self.display_bg_progress, True, align=Pango.Alignment.CENTER, font=self.bg_font_desc, scale=0.95)
+            else:
+                base_cy = cy - 6.0 * self.bg_anim
+                slide_dist = 13.0 if self.prev_line else 6.0
+                line_y = base_cy + (1.0 - lp) * slide_dist
+                self.draw_karaoke_text(cr, self.cur_line, cx, line_y, cur_max_tw, lp * text_vis * alpha, self.display_progress, True)
+                if self.cur_bg and self.bg_anim > 0.02:
+                    self.draw_karaoke_text(cr, self.cur_bg, cx, line_y + 15.0, cur_max_tw, 0.74 * lp * self.bg_anim * text_vis * alpha, self.display_bg_progress, True, align=Pango.Alignment.CENTER, font=self.bg_font_desc, scale=0.95)
+
+        self._ctrl_hitboxes = []
+        if exp > 0.04 and (1.0 - self.settings_anim) > 0.04:
+            self._draw_media_controls(cr, cx, pill_y, pill_h, exp * (1.0 - self.settings_anim), alpha)
+
+        cr.restore()
+        return False
+
+    def _draw_media_controls(self, cr, cx, pill_y, pill_h, exp_a, alpha):
+        a = exp_a * alpha
+        if a <= 0.02:
+            return
+        r_c, g_c, b_c = self.accent_rgb
+        ctrl_y = pill_y + pill_h - 21.0
+        is_playing = bool(self.parent_overlay and self.parent_overlay.spotify_playing)
+        play_k = self._anim_val("ctrl_playing", 1.0 if is_playing else 0.0)
+
+        # Subtle bottom glass divider above controls
+        div_w = 156.0
+        div = cairo.LinearGradient(cx - div_w * 0.5, ctrl_y - 17.0, cx + div_w * 0.5, ctrl_y - 17.0)
+        div.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.0)
+        div.add_color_stop_rgba(0.5, 1.0, 1.0, 1.0, 0.14 * a)
+        div.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0)
+        cr.set_source(div)
+        cr.set_line_width(1.0)
+        cr.move_to(cx - div_w * 0.5, ctrl_y - 17.0)
+        cr.line_to(cx + div_w * 0.5, ctrl_y - 17.0)
+        cr.stroke()
+
+        btns = (("prev", cx - 50.0, 14.0), ("play_pause", cx, 16.0), ("next", cx + 50.0, 14.0))
+        for act, bx, rad in btns:
+            hov = self._anim_val(f"hov_ctrl_{act}", 1.0 if self._hover_ctrl == act else 0.0)
+            pulse = self._ctrl_pulse.get(act, 0.0)
+            nudge_x = (-3.2 if act == "prev" else (3.2 if act == "next" else 0.0)) * math.sin(pulse * math.pi)
+            sc = (1.0 + 0.12 * hov) * (1.0 - 0.14 * math.sin(pulse * math.pi))
+            self._ctrl_hitboxes.append((act, (bx - rad - 3.0, ctrl_y - rad - 2.0, (rad + 3.0) * 2.0, (rad + 2.0) * 2.0)))
+
+            cr.save()
+            cr.translate(bx + nudge_x, ctrl_y)
+            cr.scale(sc, sc)
+
+            if act == "play_pause":
+                bg_a = (0.14 + 0.16 * hov + 0.14 * pulse) * a
+                cr.set_source_rgba(r_c * 0.65 + 0.35, g_c * 0.65 + 0.35, b_c * 0.65 + 0.35, bg_a)
+                cr.arc(0.0, 0.0, rad, 0.0, math.pi * 2.0)
+                cr.fill()
+                cr.set_source_rgba(1.0, 1.0, 1.0, (0.18 + 0.22 * hov) * a)
+                cr.set_line_width(1.0)
+                cr.arc(0.0, 0.0, rad, 0.0, math.pi * 2.0)
+                cr.stroke()
+            elif hov > 0.01 or pulse > 0.01:
+                cr.set_source_rgba(1.0, 1.0, 1.0, (0.11 * hov + 0.12 * pulse) * a)
+                cr.arc(0.0, 0.0, rad, 0.0, math.pi * 2.0)
+                cr.fill()
+
+            fg_a = (0.76 + 0.24 * hov if act != "play_pause" else 0.92 + 0.08 * hov) * a
+            if act == "prev":
+                cr.set_source_rgba(0.95, 0.96, 1.0, fg_a)
+                self.draw_rounded_rect(cr, -6.2, -5.0, 2.0, 10.0, 0.9)
+                cr.fill()
+                cr.move_to(-3.2, 0.0)
+                cr.line_to(5.2, -5.2)
+                cr.line_to(5.2, 5.2)
+                cr.close_path()
+                cr.fill()
+            elif act == "next":
+                cr.set_source_rgba(0.95, 0.96, 1.0, fg_a)
+                cr.move_to(3.2, 0.0)
+                cr.line_to(-5.2, -5.2)
+                cr.line_to(-5.2, 5.2)
+                cr.close_path()
+                cr.fill()
+                self.draw_rounded_rect(cr, 4.2, -5.0, 2.0, 10.0, 0.9)
+                cr.fill()
+            else:
+                if play_k > 0.02:
+                    cr.save()
+                    cr.scale(0.65 + 0.35 * play_k, 0.65 + 0.35 * play_k)
+                    cr.set_source_rgba(0.98, 0.99, 1.0, fg_a * play_k)
+                    self.draw_rounded_rect(cr, -4.4, -5.4, 3.0, 10.8, 1.2)
+                    cr.fill()
+                    self.draw_rounded_rect(cr, 1.4, -5.4, 3.0, 10.8, 1.2)
+                    cr.fill()
+                    cr.restore()
+                if (1.0 - play_k) > 0.02:
+                    pk_inv = 1.0 - play_k
+                    cr.save()
+                    cr.scale(0.65 + 0.35 * pk_inv, 0.65 + 0.35 * pk_inv)
+                    cr.set_source_rgba(0.98, 0.99, 1.0, fg_a * pk_inv)
+                    cr.move_to(-3.4, -5.8)
+                    cr.line_to(5.8, 0.0)
+                    cr.line_to(-3.4, 5.8)
+                    cr.close_path()
+                    cr.fill()
+                    cr.restore()
+            cr.restore()
+
+
+def draw_equalizer_bars(cr, width, height, smooth, color_fn, from_top=False, vis=1.0):
+    if vis <= 0.01 or not smooth or max(smooth) <= 0.003:
+        return
+    req_bars = max(16, min(len(smooth), int(APP_SETTINGS.get("eq_bars", len(smooth)))))
+    eq_h = max(60.0, float(APP_SETTINGS.get("eq_height", EQ_HEIGHT))) * vis
+    gap_ratio = max(0.08, min(0.75, float(APP_SETTINGS.get("eq_gap", GAP_RATIO))))
+    style = APP_SETTINGS.get("eq_style", "bars")
+
+    if from_top and width < 1800:
+        n_bars = max(24, min(req_bars, round(req_bars * width / 2150.0)))
+    else:
+        n_bars = req_bars
+    vals = [smooth[int(i * (len(smooth) - 1) / max(1, n_bars - 1))] for i in range(n_bars)]
+    step = width / n_bars
+    bar_w = max(2.0, step * (1.0 - gap_ratio))
+    radius = bar_w * 0.45
+
+    if style == "wave":
+        # Spatially smooth frequency bins so the wave flows like a continuous curve
+        s_vals = list(vals)
+        for _ in range(2):
+            s_vals = [
+                (s_vals[max(0, i - 1)] * 0.25 + s_vals[i] * 0.5 + s_vals[min(len(s_vals) - 1, i + 1)] * 0.25)
+                for i in range(len(s_vals))
+            ]
+        y_pts = [(v * (eq_h - 8)) if from_top else (height - max(2.0, v * (eq_h - 8))) for v in s_vals]
+        pts = [(0.0, y_pts[0])] + [(i * step + step * 0.5, y_pts[i]) for i in range(len(y_pts))] + [(float(width), y_pts[-1])]
+        cr.new_sub_path()
+        base_y = 0.0 if from_top else float(height)
+        cr.move_to(0.0, base_y)
+        cr.line_to(pts[0][0], pts[0][1])
+        # Catmull-Rom -> cubic Bezier for C1-continuous silky wave
+        for i in range(len(pts) - 1):
+            p0 = pts[max(0, i - 1)]
+            p1 = pts[i]
+            p2 = pts[i + 1]
+            p3 = pts[min(len(pts) - 1, i + 2)]
+            c1x = p1[0] + (p2[0] - p0[0]) / 6.0
+            c1y = p1[1] + (p2[1] - p0[1]) / 6.0
+            c2x = p2[0] - (p3[0] - p1[0]) / 6.0
+            c2y = p2[1] - (p3[1] - p1[1]) / 6.0
+            cr.curve_to(c1x, c1y, c2x, c2y, p2[0], p2[1])
+        cr.line_to(float(width), base_y)
+        cr.close_path()
+        grad = cairo.LinearGradient(0, 0, width, 0)
+        for t_stop in (0.0, 0.5, 1.0):
+            rc, gc, bc = color_fn(t_stop)
+            grad.add_color_stop_rgba(t_stop, rc, gc, bc, 0.66 * vis)
+        cr.set_source(grad)
+        cr.fill_preserve()
+        grad_stroke = cairo.LinearGradient(0, 0, width, 0)
+        for t_stop in (0.0, 0.5, 1.0):
+            rc, gc, bc = color_fn(t_stop)
+            grad_stroke.add_color_stop_rgba(t_stop, rc, gc, bc, 0.94 * vis)
+        cr.set_source(grad_stroke)
+        cr.set_line_width(2.2)
+        cr.stroke()
+        return
+
+    for i, val in enumerate(vals):
+        if val <= 0.003:
+            continue
+        bar_h = max(3.0, val * (eq_h - 8))
+        x = i * step + (step - bar_w) * 0.5
+        r_col, g_col, b_col = color_fn(i / max(1, n_bars - 1))
+        alpha = min(0.92, 0.50 + 0.42 * val) * vis
+        cr.set_source_rgba(r_col, g_col, b_col, alpha)
+
+        if style == "dots":
+            dot_r = max(2.2, min(bar_w * 0.55, 7.0))
+            dy = (bar_h - dot_r) if from_top else (height - bar_h + dot_r)
+            cr.arc(x + bar_w * 0.5, dy, dot_r, 0, 2.0 * math.pi)
+            cr.fill()
+            continue
+
+        if style == "capsules":
+            cap_h = max(bar_w, bar_h * 0.65)
+            cy = (bar_h - cap_h) if from_top else (height - bar_h)
+            r = min(bar_w * 0.5, cap_h * 0.5)
+            cr.new_sub_path()
+            cr.arc(x + r, cy + r, r, math.pi, 1.5 * math.pi)
+            cr.arc(x + bar_w - r, cy + r, r, 1.5 * math.pi, 2.0 * math.pi)
+            cr.arc(x + bar_w - r, cy + cap_h - r, r, 0.0, 0.5 * math.pi)
+            cr.arc(x + r, cy + cap_h - r, r, 0.5 * math.pi, math.pi)
+            cr.close_path()
+            cr.fill()
+            continue
+
+        r = min(radius, bar_w * 0.5, bar_h * 0.5)
+        cr.new_sub_path()
+        if from_top:
+            cr.move_to(x, 0)
+            cr.line_to(x + bar_w, 0)
+            cr.arc(x + bar_w - r, bar_h - r, r, 0.0, 0.5 * math.pi)
+            cr.arc(x + r, bar_h - r, r, 0.5 * math.pi, math.pi)
+            cr.close_path()
+        else:
+            y = height - bar_h
+            cr.arc(x + r, y + r, r, math.pi, 1.5 * math.pi)
+            cr.arc(x + bar_w - r, y + r, r, 1.5 * math.pi, 2.0 * math.pi)
+            cr.line_to(x + bar_w, height)
+            cr.line_to(x, height)
+            cr.close_path()
+        cr.fill()
+
+
+class TopEqualizerOverlay(Gtk.Window):
+    """Adaptive equalizer overlay for secondary monitors (top-mirrored if below primary, bottom otherwise)."""
+
+    def __init__(self, parent, monitor, primary_geom=None):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.parent = parent
+        sec_g = monitor.get_geometry()
+        self.from_top = bool(primary_geom is not None and sec_g.y >= primary_geom.y + primary_geom.height - 20)
+
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None and screen.is_composited():
+            self.set_visual(visual)
+        self.set_app_paintable(True)
+        self.set_decorated(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_accept_focus(False)
+
+        GtkLayerShell.init_for_window(self)
+        GtkLayerShell.set_monitor(self, monitor)
+        GtkLayerShell.set_layer(self, GtkLayerShell.Layer.BOTTOM)
+        GtkLayerShell.set_namespace(self, "cava-overlay-top" if self.from_top else "cava-overlay-sec")
+        GtkLayerShell.set_exclusive_zone(self, -1)
+        GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.NONE)
+        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.TOP if self.from_top else GtkLayerShell.Edge.BOTTOM, True)
+        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.LEFT, True)
+        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.RIGHT, True)
+        self.set_size_request(-1, max(80, int(APP_SETTINGS.get("eq_height", EQ_HEIGHT))))
+
+        self.connect("draw", self.on_draw)
+        self.connect("realize", self.apply_click_through)
+        self.connect("map-event", self.apply_click_through)
+        self.connect("size-allocate", self.apply_click_through)
+
+    def apply_click_through(self, *_args):
+        empty = cairo.Region()
+        self.input_shape_combine_region(empty)
+        gdk_win = self.get_window()
+        if gdk_win is not None:
+            gdk_win.input_shape_combine_region(empty, 0, 0)
+        return False
+
+    def on_draw(self, widget, cr):
+        cr.save()
+        cr.set_operator(cairo.OPERATOR_CLEAR)
+        cr.paint()
+        cr.restore()
+
+        width = widget.get_allocated_width()
+        height = widget.get_allocated_height()
+        if width <= 0 or height <= 0:
+            return False
+        if self.parent.eq_vis_sec > 0.01:
+            draw_equalizer_bars(cr, width, height, self.parent.smooth, self.parent.color_at, from_top=self.from_top, vis=self.parent.eq_vis_sec)
+        return False
+
+
+class CavaOverlay(Gtk.Window):
+    def __init__(self):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+
+        self.values = [0.0] * BARS
+        self.smooth = [0.0] * BARS
+        self.eq_vis_main = 1.0 if APP_SETTINGS.get("show_bottom_cava", True) else 0.0
+        self.eq_vis_sec = 1.0 if APP_SETTINGS.get("show_secondary_cava", True) else 0.0
+        self.cur_stops = [list(c) for c in DEFAULT_STOPS]
+        self.target_stops = [list(c) for c in DEFAULT_STOPS]
+        self.art_cache = {}
+        self.lyrics_cache = {}
+        self.year_cache = {}
+        self.current_lyrics = []
+        self.current_lyrics_times = []
+        self.auto_sync_offset = 0.0
+        self._auto_sync_target = 0.0
+        self._vocal_hist = deque(maxlen=900)
+        self._onset_bins = [0.0] * 65
+        self._onset_used = set()
+        self.current_track_label = ""
+        self.current_track_id = ""
+        self.current_track_key = None
+        self.current_persona_mode = None
+        self.recent_wallpapers = deque(maxlen=40)
+        self.current_wp_name = ""
+        self.spotify_playing = False
+        self.pos_sec = 0.0
+        self.pos_updated_at = time.monotonic()
+        self.last_pos_poll = 0.0
+        self.proc = None
+
+        self.mon_w = 1920
+        self.mon_h = 1080
+        self.old_wp_surf = None
+        self.new_wp_surf = None
+        self.last_wp_surf = None
+        self.trans_start = 0.0
+        self.trans_active = False
+        self.plasma_ready = True
+        self.trans_mode = "parallax_left"
+        self.trans_dir = 1.0
+        self.trans_angle = -0.32
+
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None and screen.is_composited():
+            self.set_visual(visual)
+        self.set_app_paintable(True)
+        self.set_decorated(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_accept_focus(False)
+
+        GtkLayerShell.init_for_window(self)
+        display = Gdk.Display.get_default()
+        primary_mon = None
+        if display is not None and display.get_n_monitors() > 0:
+            mons = [display.get_monitor(i) for i in range(display.get_n_monitors())]
+            primary_mon = display.get_primary_monitor()
+            if primary_mon is None:
+                for m in mons:
+                    if m.is_primary():
+                        primary_mon = m
+                        break
+            if primary_mon is None:
+                for m in mons:
+                    g = m.get_geometry()
+                    if g.x == 0 and g.y == 0:
+                        primary_mon = m
+                        break
+            if primary_mon is None:
+                primary_mon = max(mons, key=lambda m: m.get_geometry().width * m.get_geometry().height)
+            GtkLayerShell.set_monitor(self, primary_mon)
+            geom = primary_mon.get_geometry()
+            self.mon_w, self.mon_h = geom.width, geom.height
+        GtkLayerShell.set_layer(self, GtkLayerShell.Layer.BOTTOM)
+        GtkLayerShell.set_namespace(self, "cava-overlay")
+        GtkLayerShell.set_exclusive_zone(self, -1)
+        GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.NONE)
+        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.TOP, True)
+        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.BOTTOM, True)
+        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.LEFT, True)
+        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.RIGHT, True)
+
+        self.lyrics_bar = LyricsBar(primary_mon)
+        self.lyrics_bar.parent_overlay = self
+        self.lyrics_bar.show_all()
+
+        self.secondary_overlays = []
+        pri_geom = primary_mon.get_geometry() if primary_mon is not None else None
+        if display is not None and display.get_n_monitors() > 1:
+            for i in range(display.get_n_monitors()):
+                mon = display.get_monitor(i)
+                if mon is not None and mon != primary_mon:
+                    sec = TopEqualizerOverlay(self, mon, pri_geom)
+                    sec.show_all()
+                    self.secondary_overlays.append(sec)
+        self.lyrics_bar.has_secondary_mon = len(self.secondary_overlays) > 0
+
+        self.connect("draw", self.on_draw)
+        self.connect("realize", self.apply_click_through)
+        self.connect("map-event", self.apply_click_through)
+        self.connect("size-allocate", self.apply_click_through)
+        self.connect("destroy", self.on_destroy)
+
+        self.setup_spotify_watcher()
+        self._reexec_timer = None
+        if display is not None:
+            display.connect("monitor-added", self._schedule_reexec)
+            display.connect("monitor-removed", self._schedule_reexec)
+        GLib.timeout_add(16, self.on_tick)
+
+    def _schedule_reexec(self, *_args):
+        if self._reexec_timer is not None:
+            GLib.source_remove(self._reexec_timer)
+        self._reexec_timer = GLib.timeout_add(1000, self._do_reexec)
+
+    def _do_reexec(self):
+        self._reexec_timer = None
+        self.stop_cava()
+        os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)])
+        return False
+
+    def apply_click_through(self, *_args):
+        empty = cairo.Region()
+        self.input_shape_combine_region(empty)
+        gdk_win = self.get_window()
+        if gdk_win is not None:
+            gdk_win.input_shape_combine_region(empty, 0, 0)
+        return False
+
+    def setup_spotify_watcher(self):
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.bus.signal_subscribe(
+            "org.freedesktop.DBus",
+            "org.freedesktop.DBus",
+            "NameOwnerChanged",
+            "/org/freedesktop/DBus",
+            SPOTIFY_BUS,
+            Gio.DBusSignalFlags.NONE,
+            self.on_name_owner_changed,
+        )
+        self.bus.signal_subscribe(
+            SPOTIFY_BUS,
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            MPRIS_PATH,
+            MPRIS_PLAYER_IFACE,
+            Gio.DBusSignalFlags.NONE,
+            self.on_mpris_props_changed,
+        )
+        self.bus.signal_subscribe(
+            SPOTIFY_BUS,
+            MPRIS_PLAYER_IFACE,
+            "Seeked",
+            MPRIS_PATH,
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self.on_seeked,
+        )
+        self.refresh_spotify_state()
+
+    def on_name_owner_changed(self, _conn, _sender, _path, _iface, _sig, params):
+        _name, _old_owner, new_owner = params.unpack()
+        if new_owner:
+            self.refresh_spotify_state()
+        else:
+            self.spotify_playing = False
+            self.current_lyrics = []
+            self.current_lyrics_times = []
+            self.stop_cava()
+
+    def on_seeked(self, _conn, _sender, _path, _iface, _sig, params):
+        pos_us = params.unpack()[0]
+        self.pos_sec = pos_us / 1_000_000.0
+        self.pos_updated_at = time.monotonic()
+        self._vocal_hist.clear()
+
+    def on_mpris_props_changed(self, _conn, _sender, _path, _iface, _sig, params):
+        _iface_name, changed, _invalidated = params.unpack()
+        if "PlaybackStatus" in changed:
+            self.update_playback_status(changed["PlaybackStatus"])
+        if "Metadata" in changed:
+            self.update_metadata(changed["Metadata"])
+
+    def poll_position(self):
+        try:
+            self.bus.call(
+                SPOTIFY_BUS,
+                MPRIS_PATH,
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                GLib.Variant("(ss)", (MPRIS_PLAYER_IFACE, "Position")),
+                GLib.VariantType("(v)"),
+                Gio.DBusCallFlags.NONE,
+                300,
+                None,
+                self._on_position_polled,
+            )
+        except Exception:
+            pass
+
+    def _on_position_polled(self, bus, res):
+        try:
+            val = bus.call_finish(res)
+            polled = val.unpack()[0] / 1_000_000.0
+            now = time.monotonic()
+            predicted = self.pos_sec + (now - self.pos_updated_at)
+            drift = polled - predicted
+            if abs(drift) > 0.10 or not self.spotify_playing:
+                self.pos_sec = polled
+            else:
+                # Smoothly nudge without micro-stutter in word/karaoke sweep
+                self.pos_sec = predicted + drift * 0.55
+            self.pos_updated_at = now
+        except Exception:
+            pass
+
+    def refresh_spotify_state(self):
+        try:
+            res = self.bus.call_sync(
+                SPOTIFY_BUS,
+                MPRIS_PATH,
+                "org.freedesktop.DBus.Properties",
+                "GetAll",
+                GLib.Variant("(s)", (MPRIS_PLAYER_IFACE,)),
+                GLib.VariantType("(a{sv})"),
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            props = res.unpack()[0]
+            if "Position" in props:
+                self.pos_sec = props["Position"] / 1_000_000.0
+                self.pos_updated_at = time.monotonic()
+            if "PlaybackStatus" in props:
+                self.update_playback_status(props["PlaybackStatus"])
+            if "Metadata" in props:
+                self.update_metadata(props["Metadata"])
+        except Exception:
+            self.spotify_playing = False
+            self.stop_cava()
+
+    def update_playback_status(self, status):
+        self.spotify_playing = status == "Playing"
+        if self.spotify_playing:
+            self.poll_position()
+            self.start_cava()
+        else:
+            self.values = [0.0] * BARS
+
+    def _detect_persona_mode(self, artist, title, album):
+        s = f"{artist} {title} {album}".lower()
+        if re.search(r"persona\s*5|persona5|\bp5[rstx]?\b", s) or (
+            ("atlus" in s or "アトラス" in s or "meguro" in s) and any(k in s for k in ("royal", "strikers", "tactica"))
+        ) or any(k in s for k in (
+            "wake up, get up, get out there", "last surprise", "life will change",
+            "rivers in the desert", "beneath the mask", "colors flying high",
+            "whims of fate", "throw away your mask",
+        )):
+            return "p5_cut"
+        if re.search(r"persona\s*3|persona3|\bp3[rpf]?\b|p3\s*fes", s) or (
+            ("atlus" in s or "アトラス" in s or "meguro" in s or "lotus juice" in s) and "reload" in s
+        ) or any(k in s for k in (
+            "azumi takahashi", "burn my dread", "mass destruction", "color your night",
+            "full moon full life", "it's going down now", "iwatodai", "paulownia mall", "tartarus",
+        )):
+            return "p3_wipe"
+        return None
+
+    def update_metadata(self, meta):
+        art_url = meta.get("mpris:artUrl")
+        artist = (meta.get("xesam:artist") or [""])[0]
+        title = meta.get("xesam:title", "")
+        album = meta.get("xesam:album", "")
+        length_s = int((meta.get("mpris:length") or 0) / 1_000_000)
+        track_id = meta.get("mpris:trackid") or f"{artist}-{title}"
+        track_key = (track_id, art_url)
+        if not art_url or track_key == self.current_track_key:
+            return
+        self.current_track_key = track_key
+        self.current_track_id = track_id
+        self.current_persona_mode = self._detect_persona_mode(artist, title, album)
+        base_label = f"{artist} — {title}" if artist else title
+        cached_year = self.year_cache.get(track_id)
+        self.current_track_label = f"{base_label} · {cached_year}" if cached_year else base_label
+        self.pos_sec = 0.0
+        self.pos_updated_at = time.monotonic()
+        self.poll_position()
+
+        if track_id not in self.year_cache:
+            def year_worker():
+                yr = fetch_track_year(meta, track_id)
+                self.year_cache[track_id] = yr
+                if yr and self.current_track_key == track_key:
+                    GLib.idle_add(self._set_track_year, track_key, base_label, yr)
+
+            threading.Thread(target=year_worker, daemon=True).start()
+
+        # Fetch lyrics in background thread
+        lyrics_key = (artist, title)
+        if lyrics_key in self.lyrics_cache:
+            entries, is_synced = self.lyrics_cache[lyrics_key]
+            self.set_lyrics(entries, is_synced)
+        else:
+            self.set_lyrics([], True)
+
+            def lyrics_worker():
+                time.sleep(0.18)
+                if self.current_track_key != track_key:
+                    return
+                entries, is_synced = fetch_synced_lyrics(artist, title, album, length_s, track_id=track_id)
+                self.lyrics_cache[lyrics_key] = (entries, is_synced)
+                if self.current_track_key == track_key:
+                    GLib.idle_add(self.set_lyrics, entries, is_synced)
+
+            threading.Thread(target=lyrics_worker, daemon=True).start()
+
+        # Fetch palette + wallpaper in background thread
+        def wp_worker():
+            try:
+                time.sleep(0.18)
+                if self.current_track_key != track_key:
+                    return
+                if art_url in self.art_cache:
+                    raw, pastel, cover_lum = self.art_cache[art_url]
+                else:
+                    raw, cover_lum = extract_palette(art_url, return_luma=True)
+                    pastel = [to_pastel(c) for c in raw]
+                    self.art_cache[art_url] = (raw, pastel, cover_lum)
+
+                if self.current_track_key != track_key:
+                    return
+                GLib.idle_add(self.set_target_palette, pastel)
+                if APP_SETTINGS.get("codium_doki_sync", True):
+                    t_mode = self.current_persona_mode or APP_SETTINGS.get("wp_trans_mode", "random")
+                    t_ms = int(APP_SETTINGS.get("wp_trans_ms", 1050))
+                    sync_vscodium_doki_theme(raw, cover_lum=cover_lum, trans_mode=t_mode, trans_ms=t_ms)
+                if not APP_SETTINGS.get("wp_enabled", True) or self.current_track_key != track_key:
+                    return
+                wp_path = pick_matching_wallpaper(raw, self.recent_wallpapers, cover_lum=cover_lum)
+                if wp_path and self.current_track_key == track_key:
+                    self.recent_wallpapers.append(wp_path)
+                    new_surf = load_cover_surface(wp_path, self.mon_w, self.mon_h)
+                    blur_surf = make_blurred_top_surface(wp_path, self.mon_w, self.mon_h)
+                    if self.current_track_key == track_key:
+                        GLib.idle_add(self.lyrics_bar.set_blur_surface, blur_surf, self.mon_w)
+                        GLib.idle_add(self.start_wallpaper_transition, new_surf, wp_path)
+            except Exception:
+                if self.current_track_key == track_key:
+                    GLib.idle_add(self.set_target_palette, DEFAULT_STOPS)
+
+        threading.Thread(target=wp_worker, daemon=True).start()
+
+    def _set_track_year(self, track_key, base_label, year):
+        if self.current_track_key == track_key and year:
+            self.current_track_label = f"{base_label} · {year}"
+        return False
+
+    def media_control(self, action):
+        method = {"prev": "Previous", "play_pause": "PlayPause", "next": "Next"}.get(action)
+        if not method:
+            return
+        if action == "play_pause":
+            self.spotify_playing = not self.spotify_playing
+        try:
+            self.bus.call(
+                SPOTIFY_BUS,
+                MPRIS_PATH,
+                MPRIS_PLAYER_IFACE,
+                method,
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                500,
+                None,
+                None,
+            )
+        except Exception:
+            pass
+
+    def seek_to_sec(self, sec):
+        if not self.current_track_id or not str(self.current_track_id).startswith("/"):
+            return
+        pos_us = max(0, int(sec * 1_000_000))
+        try:
+            self.bus.call(
+                SPOTIFY_BUS,
+                MPRIS_PATH,
+                MPRIS_PLAYER_IFACE,
+                "SetPosition",
+                GLib.Variant("(ox)", (self.current_track_id, pos_us)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+                None,
+            )
+            self.pos_sec = max(0.0, float(sec))
+            self.pos_updated_at = time.monotonic()
+        except Exception:
+            pass
+
+    def set_lyrics(self, entries, is_synced=True):
+        if entries and entries[0][0] <= 3.0 and " — " in self.current_track_label:
+            parts = [p.strip().lower() for p in self.current_track_label.split(" — ", 1)]
+            first_l = (entries[0][1] or "").strip().lower()
+            if len(parts) == 2 and parts[0] and parts[1] and parts[0] in first_l and parts[1] in first_l and ("-" in first_l or "—" in first_l):
+                entries = entries[1:]
+        self.current_lyrics = entries
+        self.current_lyrics_times = [e[0] for e in entries]
+        self.lyrics_is_synced = is_synced
+        self._has_word_lyrics = any(e[2] for e in entries)
+        self.auto_sync_offset = 0.0
+        self._auto_sync_target = 0.0
+        self._vocal_hist.clear()
+        self._onset_bins = [0.0] * 65
+        self._onset_used.clear()
+        self._onset_good_hits = 0
+        return False
+
+    def set_target_palette(self, pal):
+        self.target_stops = [list(c) for c in pal]
+        try:
+            os.makedirs(os.path.dirname(SETTINGS_PATH), exist_ok=True)
+            with open(os.path.join(os.path.dirname(SETTINGS_PATH), "palette.json"), "w", encoding="utf-8") as f:
+                json.dump(self.target_stops, f)
+        except Exception:
+            pass
+        return False
+
+    def get_wallpaper_list(self):
+        try:
+            exts = (".jpg", ".jpeg", ".png", ".webp")
+            return sorted(f for f in os.listdir(WALLPAPER_DIR) if f.lower().endswith(exts))
+        except Exception:
+            return []
+
+    def apply_manual_wallpaper(self, wp_path):
+        def worker():
+            try:
+                new_surf = load_cover_surface(wp_path, self.mon_w, self.mon_h)
+                blur_surf = make_blurred_top_surface(wp_path, self.mon_w, self.mon_h)
+                GLib.idle_add(self.lyrics_bar.set_blur_surface, blur_surf, self.mon_w)
+                GLib.idle_add(self.start_wallpaper_transition, new_surf, wp_path)
+            except Exception:
+                pass
+        threading.Thread(target=worker, daemon=True).start()
+
+    def step_manual_wallpaper(self, action):
+        files = self.get_wallpaper_list()
+        if not files:
+            return
+        cur = self.current_wp_name
+        if action == "rand":
+            pool = [f for f in files if f != cur] or files
+            chosen = random.choice(pool)
+        else:
+            delta = -1 if action == "prev" else 1
+            idx = (files.index(cur) + delta) % len(files) if cur in files else 0
+            chosen = files[idx]
+        self.apply_manual_wallpaper(os.path.join(WALLPAPER_DIR, chosen))
+
+    def choose_wallpaper_file(self):
+        dlg = Gtk.FileChooserDialog(
+            title="Выбрать обои",
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
+        flt = Gtk.FileFilter()
+        flt.set_name("Изображения")
+        for pat in ("*.png", "*.jpg", "*.jpeg", "*.webp", "*.PNG", "*.JPG", "*.JPEG", "*.WEBP"):
+            flt.add_pattern(pat)
+        dlg.add_filter(flt)
+        if os.path.isdir(WALLPAPER_DIR):
+            dlg.set_current_folder(WALLPAPER_DIR)
+        resp = dlg.run()
+        src = dlg.get_filename() if resp == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        if not src:
+            return
+        os.makedirs(WALLPAPER_DIR, exist_ok=True)
+        dest = os.path.join(WALLPAPER_DIR, os.path.basename(src))
+        if os.path.abspath(src) != os.path.abspath(dest):
+            try:
+                shutil.copy2(src, dest)
+            except Exception:
+                dest = src
+        self.apply_manual_wallpaper(dest)
+
+    def start_wallpaper_transition(self, new_surf, wp_path):
+        self.current_wp_name = os.path.basename(wp_path)
+        self.old_wp_surf = self.last_wp_surf
+        self.new_wp_surf = new_surf
+        self.last_wp_surf = new_surf
+        mode_cfg = APP_SETTINGS.get("wp_trans_mode", "random")
+        if self.current_persona_mode in ("p3_wipe", "p5_cut"):
+            self.trans_mode = self.current_persona_mode
+        elif mode_cfg == "parallax":
+            self.trans_mode = random.choice(["parallax_left", "parallax_right"])
+        elif mode_cfg in ("parallax_up", "keynote_zoom", "fade", "p3_wipe", "p5_cut"):
+            self.trans_mode = mode_cfg
+        else:
+            self.trans_mode = random.choice(["parallax_left", "parallax_right", "parallax_up", "keynote_zoom", "p3_wipe", "p5_cut"])
+        self.trans_dir = random.choice([-1.0, 1.0])
+        self.trans_angle = random.choice([-0.44, -0.26, 0.26, 0.44, -0.78, 0.78])
+        self.trans_start = time.monotonic()
+        self.trans_active = True
+        self.plasma_ready = False
+        self.queue_draw()
+
+        def apply_and_mark():
+            apply_wallpaper(wp_path)
+            time.sleep(0.35)
+            GLib.idle_add(self.mark_plasma_ready)
+
+        threading.Thread(target=apply_and_mark, daemon=True).start()
+        return False
+
+    def mark_plasma_ready(self):
+        self.plasma_ready = True
+        return False
+
+    def ensure_spotify_audio_tap(self):
+        try:
+            sinks = subprocess.run(
+                ["pactl", "list", "short", "sinks"],
+                capture_output=True, text=True, timeout=2,
+            ).stdout
+            if "cava_spotify_tap" not in sinks:
+                subprocess.run(
+                    [
+                        "pactl", "load-module", "module-null-sink",
+                        "sink_name=cava_spotify_tap",
+                        "sink_properties=device.description=CavaSpotifyTap",
+                    ],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
+                )
+            ports_out = subprocess.run(
+                ["pw-link", "-o"],
+                capture_output=True, text=True, timeout=2,
+            ).stdout.splitlines()
+            for ch in ("FL", "FR"):
+                matched = [
+                    p.strip() for p in ports_out
+                    if "spotify" in p.lower() and "cava_spotify_tap" not in p.lower()
+                    and ":output_" in p and p.strip().endswith(f"_{ch}")
+                ]
+                if not matched:
+                    matched = [f"spotify:output_{ch}"]
+                for src_port in matched:
+                    subprocess.run(
+                        ["pw-link", src_port, f"cava_spotify_tap:playback_{ch}"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
+                    )
+        except Exception:
+            pass
+
+    def start_cava(self):
+        if self.proc is not None and self.proc.poll() is None:
+            return
+        self.ensure_spotify_audio_tap()
+        self.proc = subprocess.Popen(
+            ["cava", "-p", CAVA_CONF],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+        os.set_blocking(self.proc.stdout.fileno(), False)
+
+    def stop_cava(self):
+        self.values = [0.0] * BARS
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+        self.proc = None
+
+    def on_destroy(self, _widget):
+        self.stop_cava()
+        Gtk.main_quit()
+
+    @staticmethod
+    def _line_sing_duration(gap, text):
+        usable = max(0.35, gap - 0.06)
+        if gap <= 3.2:
+            return max(0.35, usable * 0.94)
+        syls = sum(_count_syllables(w) for w in text.split())
+        pauses = sum(1 for w in text.split() if w.endswith((",", ";", ":", ".", "!", "?", "—", "-")))
+        est_sing = max(1.4 if gap <= 7.0 else 3.2, syls * 0.36 + pauses * 0.40)
+        return min(usable * 0.92, est_sing)
+
+    def _compute_line_progress(self, now_pos, start_t, end_t, text, words):
+        if words:
+            total_chars = max(1, len(text))
+            done_chars = 0
+            for wi, witem in enumerate(words):
+                if len(witem) == 3:
+                    wt, wnext, wtxt = witem
+                else:
+                    wt, wtxt = witem
+                    wnext = words[wi + 1][0] if wi + 1 < len(words) else end_t
+                if now_pos >= wnext:
+                    done_chars += len(wtxt)
+                elif now_pos > wt:
+                    wdur = max(0.04, wnext - wt)
+                    if wi + 1 == len(words):
+                        wdur = min(2.0, wdur)
+                    done_chars += len(wtxt) * min(1.0, (now_pos - wt) / wdur)
+                    break
+                else:
+                    break
+            return max(0.0, min(1.0, done_chars / total_chars))
+
+        gap = max(0.3, end_t - start_t)
+        sing_dur = self._line_sing_duration(gap, text)
+        raw_p = max(0.0, min(1.0, (now_pos - start_t) / sing_dur))
+        w_weights = _build_word_weights(text)
+        if not w_weights:
+            return raw_p
+        total_w = sum(w for _, w in w_weights)
+        total_c = max(1, sum(len(tok) for tok, _ in w_weights))
+        target_w = raw_p * total_w
+        acc_w = 0.0
+        acc_c = 0.0
+        for tok, w in w_weights:
+            if acc_w + w >= target_w:
+                frac = (target_w - acc_w) / max(0.01, w)
+                acc_c += len(tok) * frac
+                break
+            acc_w += w
+            acc_c += len(tok)
+        return max(0.0, min(1.0, acc_c / total_c))
+
+    def current_lyric_info(self):
+        if not self.spotify_playing or not self.current_lyrics:
+            self._cur_lyric_key = None
+            return False, "", 0.0, ["", ""], ["", "", ""], ""
+        base_lead = 0.02 if getattr(self, "_has_word_lyrics", False) else 0.04
+        now_pos = self.pos_sec + (time.monotonic() - self.pos_updated_at) + base_lead + self.auto_sync_offset + (float(APP_SETTINGS.get("sync_offset_ms", 0)) / 1000.0)
+        idx = bisect_right(self.current_lyrics_times, now_pos) - 1
+
+        def next_nonempty(start_i):
+            out, ts = [], []
+            for j in range(start_i, len(self.current_lyrics)):
+                if self.current_lyrics[j][1]:
+                    out.append(self.current_lyrics[j][1])
+                    ts.append(self.current_lyrics[j][0])
+                    if len(out) == 3:
+                        break
+            while len(out) < 3:
+                out.append("")
+                ts.append(None)
+            return out, ts
+
+        def prev_nonempty(end_i):
+            out, ts = [], []
+            for j in range(end_i, -1, -1):
+                if self.current_lyrics[j][1]:
+                    out.append(self.current_lyrics[j][1])
+                    ts.append(self.current_lyrics[j][0])
+                    if len(out) == 2:
+                        break
+            while len(out) < 2:
+                out.append("")
+                ts.append(None)
+            return [out[1], out[0]], [ts[1], ts[0]]
+
+        upcoming, upcoming_ts = next_nonempty(max(0, idx + 1))
+
+        if idx < 0:
+            self._cur_line_times = [None, None] + upcoming_ts
+            first_t = self.current_lyrics_times[0]
+            progress = max(0.0, min(1.0, now_pos / max(0.5, first_t)))
+            return bool(upcoming[0]), "", progress, ["", ""], upcoming, ""
+
+        entry = self.current_lyrics[idx]
+        start_t, text, words, bg_text = entry[:4]
+        bg_words = entry[4] if len(entry) > 4 else None
+        if idx + 1 < len(self.current_lyrics):
+            end_t = self.current_lyrics[idx + 1][0]
+        else:
+            end_t = start_t + 4.5
+
+        prevs, prevs_ts = prev_nonempty(idx - 1)
+        self._cur_line_times = prevs_ts + upcoming_ts
+
+        if not text:
+            if idx > 0 and (end_t - start_t) < 3.5 and prevs[1]:
+                return True, prevs[1], 1.0, [prevs[0], ""], upcoming, ""
+            if not upcoming[0]:
+                self._cur_lyric_key = None
+                return False, "", 0.0, ["", ""], upcoming, ""
+            dur = max(0.5, end_t - start_t)
+            progress = max(0.0, min(0.99, (now_pos - start_t) / dur))
+            self._cur_lyric_key = ("inst", idx)
+            return True, "", progress, prevs, upcoming, ""
+
+        if idx == len(self.current_lyrics) - 1 and now_pos > end_t + 1.0:
+            self._cur_lyric_key = None
+            return False, "", 0.0, ["", ""], upcoming, ""
+
+        if not getattr(self, "lyrics_is_synced", True):
+            self._cur_lyric_key = (idx, start_t, text)
+            return True, text, 1.0, prevs, upcoming, bg_text
+
+        gap = end_t - start_t
+        if idx + 1 < len(self.current_lyrics) and gap > 7.0:
+            if words:
+                inst_start = words[-1][0] + 1.2
+            else:
+                inst_start = start_t + self._line_sing_duration(gap, text) + 0.4
+            if end_t - inst_start >= 3.5 and now_pos >= inst_start:
+                if not upcoming[0]:
+                    self._cur_lyric_key = None
+                    return False, "", 0.0, ["", ""], upcoming, ""
+                progress = max(0.0, min(0.99, (now_pos - inst_start) / (end_t - inst_start)))
+                self._cur_lyric_key = ("inst", idx)
+                return True, "", progress, [prevs[1], text], upcoming, ""
+
+        self._cur_lyric_key = (idx, start_t, text)
+        progress = self._compute_line_progress(now_pos, start_t, end_t, text, words)
+        if bg_text:
+            if bg_words:
+                self._cur_bg_progress = self._compute_line_progress(now_pos, bg_words[0][0], end_t, bg_text, bg_words)
+            else:
+                self._cur_bg_progress = max(0.0, min(1.0, (progress - 0.65) / 0.35))
+        else:
+            self._cur_bg_progress = 0.0
+        return True, text, progress, prevs, upcoming, bg_text
+
+    def _sync_settings(self, now):
+        if now - getattr(self, "_last_cfg_check", 0.0) < 0.35:
+            return
+        self._last_cfg_check = now
+        try:
+            mtime = os.path.getmtime(SETTINGS_PATH)
+        except Exception:
+            mtime = 0.0
+        if mtime != getattr(self, "_cfg_mtime", 0.0):
+            self._cfg_mtime = mtime
+            old_ts = APP_SETTINGS.get("clear_cache_ts", 0)
+            old_top = APP_SETTINGS.get("lyrics_on_top", False)
+            old_lp = APP_SETTINGS.get("use_lyricsplus", True)
+            old_eq_h = int(APP_SETTINGS.get("eq_height", EQ_HEIGHT))
+            APP_SETTINGS.clear()
+            APP_SETTINGS.update(load_settings())
+            new_eq_h = max(80, int(APP_SETTINGS.get("eq_height", EQ_HEIGHT)))
+            if new_eq_h != old_eq_h:
+                for sec in self.secondary_overlays:
+                    sec.set_size_request(-1, new_eq_h)
+                    sec.resize(max(1, sec.get_allocated_width()), new_eq_h)
+            new_top = APP_SETTINGS.get("lyrics_on_top", False)
+            if new_top != old_top:
+                GtkLayerShell.set_layer(
+                    self.lyrics_bar,
+                    GtkLayerShell.Layer.TOP if new_top else GtkLayerShell.Layer.BOTTOM,
+                )
+            if APP_SETTINGS.get("clear_cache_ts", 0) != old_ts or APP_SETTINGS.get("use_lyricsplus", True) != old_lp:
+                self.lyrics_cache.clear()
+                self.current_track_key = None
+                self.refresh_spotify_state()
+            self.lyrics_bar.queue_draw()
+            self.queue_draw()
+
+    def _update_auto_sync(self, raw_pos):
+        if not self.lyrics_is_synced or not self.current_lyrics:
+            return
+        vocal_e = sum(self.values[18:50]) / 32.0
+        self._vocal_hist.append((raw_pos, vocal_e))
+        if len(self._vocal_hist) < 40:
+            self.auto_sync_offset += (self._auto_sync_target - self.auto_sync_offset) * 0.04
+            return
+
+        # Check qualifying lyric starts after a pause/gap once [t_i - 0.90, t_i + 0.85] is recorded
+        idx_hi = bisect_right(self.current_lyrics_times, raw_pos - 0.85) - 1
+        if 0 <= idx_hi < len(self.current_lyrics) and idx_hi not in self._onset_used:
+            t_i, txt_i = self.current_lyrics[idx_hi][0], self.current_lyrics[idx_hi][1]
+            prev_t = self.current_lyrics[idx_hi - 1][0] if idx_hi > 0 else 0.0
+            prev_txt = self.current_lyrics[idx_hi - 1][1] if idx_hi > 0 else ""
+            if txt_i and ((idx_hi == 0 and t_i >= 1.0) or (t_i - prev_t >= 1.0) or not prev_txt):
+                self._onset_used.add(idx_hi)
+                hist = [p for p in self._vocal_hist if t_i - 1.10 <= p[0] <= t_i + 1.05]
+                if len(hist) >= 35:
+                    ht = [p[0] for p in hist]
+                    hv = [p[1] for p in hist]
+                    curve = [0.0] * 65
+                    for b in range(65):
+                        dt = -0.80 + b * 0.025
+                        tc = t_i + dt
+                        lo_b = bisect_right(ht, tc - 0.25)
+                        hi_b = bisect_right(ht, tc - 0.03)
+                        lo_a = bisect_right(ht, tc)
+                        hi_a = bisect_right(ht, tc + 0.22)
+                        if hi_b > lo_b and hi_a > lo_a:
+                            e_before = sum(hv[lo_b:hi_b]) / (hi_b - lo_b)
+                            e_after = sum(hv[lo_a:hi_a]) / (hi_a - lo_a)
+                            curve[b] = max(0.0, e_after - e_before)
+                    pk = max(curve)
+                    mean_c = sum(curve) / 65.0
+                    if pk > 0.035 and pk > mean_c * 2.4:
+                        for b in range(65):
+                            self._onset_bins[b] += curve[b] / pk
+                        self._onset_good_hits = getattr(self, "_onset_good_hits", 0) + 1
+                        if self._onset_good_hits >= 3:
+                            best_b = max(
+                                range(65),
+                                key=lambda b: self._onset_bins[b] * math.exp(-(((-0.80 + b * 0.025) / 0.35) ** 2)),
+                            )
+                            best_delta = -0.80 + best_b * 0.025
+                            self._auto_sync_target = max(-0.25, min(0.25, -best_delta))
+
+        self.auto_sync_offset += (self._auto_sync_target - self.auto_sync_offset) * 0.04
+
+    def on_tick(self):
+        now = time.monotonic()
+        self._sync_settings(now)
+        if self.spotify_playing and now - getattr(self, "_last_tap_check", 0.0) >= 3.0:
+            self._last_tap_check = now
+            threading.Thread(target=self.ensure_spotify_audio_tap, daemon=True).start()
+
+        if self.spotify_playing and now - self.last_pos_poll >= 0.4:
+            self.last_pos_poll = now
+            self.poll_position()
+
+        show_bar, line, progress, prevs, next_lines, cur_bg = self.current_lyric_info()
+        if not APP_SETTINGS.get("show_lyrics_pill", True):
+            show_bar = False
+        if show_bar and not line and not APP_SETTINGS.get("show_embers", True):
+            show_bar = False
+        energy = sum(self.smooth[:16]) / 16.0 if self.smooth else 0.0
+        mini = [
+            sum(self.smooth[i * 10 : (i + 1) * 10]) / 10.0
+            for i in range(5)
+        ] if self.smooth else [0.0] * 5
+        self.lyrics_bar.set_state(
+            show_bar, line, progress, energy, self.cur_stops[0], self.cur_stops[2],
+            context_prev=prevs[1], context_prevs=prevs, next_lines=next_lines,
+            track_label=self.current_track_label, mini_levels=mini, stops=self.cur_stops,
+            cur_bg=cur_bg, line_id=getattr(self, "_cur_lyric_key", None),
+            bg_progress=getattr(self, "_cur_bg_progress", 0.0),
+            line_times=getattr(self, "_cur_line_times", None),
+        )
+        self.lyrics_bar.step_animation()
+
+        if self.spotify_playing and self.proc is not None and self.proc.stdout is not None:
+            fd = self.proc.stdout.fileno()
+            latest = None
+            while True:
+                r, _, _ = select.select([fd], [], [], 0)
+                if not r:
+                    break
+                chunk = os.read(fd, BARS * 8)
+                if not chunk:
+                    break
+                if len(chunk) >= BARS:
+                    offset = len(chunk) - (len(chunk) % BARS) - BARS
+                    if offset >= 0:
+                        latest = chunk[offset : offset + BARS]
+
+            if latest is not None:
+                for i in range(BARS):
+                    self.values[i] = latest[i] / 255.0
+                self._update_auto_sync(self.pos_sec + (now - self.pos_updated_at))
+
+        changed = False
+        if self.trans_active:
+            elapsed_ms = (now - self.trans_start) * 1000.0
+            trans_ms = max(120.0, float(APP_SETTINGS.get("wp_trans_ms", TRANSITION_MS)))
+            if elapsed_ms >= trans_ms and self.plasma_ready:
+                self.trans_active = False
+            changed = True
+
+        for s_idx in range(3):
+            for ch in range(3):
+                diff = self.target_stops[s_idx][ch] - self.cur_stops[s_idx][ch]
+                if abs(diff) > 0.002:
+                    self.cur_stops[s_idx][ch] += diff * 0.06
+                    changed = True
+                else:
+                    self.cur_stops[s_idx][ch] = self.target_stops[s_idx][ch]
+
+        tgt_m = 1.0 if APP_SETTINGS.get("show_bottom_cava", True) else 0.0
+        if abs(tgt_m - self.eq_vis_main) > 0.004:
+            self.eq_vis_main += (tgt_m - self.eq_vis_main) * 0.14
+            changed = True
+        else:
+            self.eq_vis_main = tgt_m
+
+        tgt_s = 1.0 if APP_SETTINGS.get("show_secondary_cava", True) else 0.0
+        if abs(tgt_s - self.eq_vis_sec) > 0.004:
+            self.eq_vis_sec += (tgt_s - self.eq_vis_sec) * 0.14
+            changed = True
+        else:
+            self.eq_vis_sec = tgt_s
+
+        for i in range(BARS):
+            target = self.values[i] if self.spotify_playing else 0.0
+            cur = self.smooth[i]
+            eq_dec = max(0.06, min(0.75, float(APP_SETTINGS.get("eq_smooth", 0.22))))
+            eq_att = min(0.85, eq_dec * 2.4)
+            alpha = eq_att if target > cur else eq_dec
+            nxt = cur + (target - cur) * alpha
+            if nxt < 0.003:
+                nxt = 0.0
+            if abs(nxt - cur) > 0.001:
+                changed = True
+            self.smooth[i] = nxt
+
+        if changed:
+            self.queue_draw()
+            for sec in self.secondary_overlays:
+                sec.queue_draw()
+
+        self._ws_eq_tick = (getattr(self, "_ws_eq_tick", 0) + 1) & 1
+        if self._ws_eq_tick == 0 and _DOKI_WS_CLIENTS:
+            _ws_broadcast(json.dumps({
+                "type": "eq",
+                "bars": [round(v, 3) for v in self.smooth],
+                "stops": [[round(c[0], 3), round(c[1], 3), round(c[2], 3)] for c in self.cur_stops],
+                "style": APP_SETTINGS.get("eq_style", "bars"),
+                "n": int(APP_SETTINGS.get("eq_bars", BARS)),
+                "h": int(APP_SETTINGS.get("eq_height", EQ_HEIGHT)),
+                "gap": float(APP_SETTINGS.get("eq_gap", GAP_RATIO)),
+                "vis": round(self.eq_vis_main, 3),
+            }))
+        return True
+
+    def color_at(self, t):
+        if t <= 0.5:
+            f = t * 2.0
+            c0, c1 = self.cur_stops[0], self.cur_stops[1]
+        else:
+            f = (t - 0.5) * 2.0
+            c0, c1 = self.cur_stops[1], self.cur_stops[2]
+        return (
+            c0[0] + (c1[0] - c0[0]) * f,
+            c0[1] + (c1[1] - c0[1]) * f,
+            c0[2] + (c1[2] - c0[2]) * f,
+        )
+
+    def _draw_trans_parallax_h(self, cr, width, height, p, fade, raw_t):
+        d = 1.0 if self.trans_mode == "parallax_left" else -1.0
+        cr.save()
+        cr.translate(width * 0.5 - d * p * width * 0.14, height * 0.5)
+        cr.scale(1.0 - 0.03 * p, 1.0 - 0.03 * p)
+        cr.translate(-width * 0.5, -height * 0.5)
+        cr.set_source_surface(self.old_wp_surf, 0, 0)
+        cr.get_source().set_extend(cairo.EXTEND_PAD)
+        cr.paint()
+        cr.set_source_rgba(0, 0, 0, 0.32 * p)
+        cr.paint()
+        cr.restore()
+
+        edge_x = (width * (1.0 - p)) if d > 0 else (width * p)
+        cr.save()
+        cr.rectangle(edge_x if d > 0 else 0, 0, (width - edge_x) if d > 0 else edge_x, height)
+        cr.clip()
+        cr.translate(width * 0.5 + d * (1.0 - p) * width * 0.16, height * 0.5)
+        cr.scale(1.035 - 0.035 * p, 1.035 - 0.035 * p)
+        cr.translate(-width * 0.5, -height * 0.5)
+        cr.set_source_surface(self.new_wp_surf, 0, 0)
+        cr.get_source().set_extend(cairo.EXTEND_PAD)
+        cr.paint()
+        cr.restore()
+
+        sh_a = math.sin(raw_t * math.pi) * 0.35
+        if sh_a > 0.01:
+            sh = cairo.LinearGradient(edge_x - d * 36.0, 0, edge_x, 0)
+            sh.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.0)
+            sh.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, sh_a)
+            cr.set_source(sh)
+            cr.paint()
+
+    def _draw_trans_parallax_v(self, cr, width, height, p, fade, raw_t):
+        vdir = getattr(self, "trans_dir", 1.0)
+        cr.save()
+        cr.translate(width * 0.5, height * 0.5 - vdir * p * height * 0.12)
+        cr.scale(1.0 - 0.03 * p, 1.0 - 0.03 * p)
+        cr.translate(-width * 0.5, -height * 0.5)
+        cr.set_source_surface(self.old_wp_surf, 0, 0)
+        cr.get_source().set_extend(cairo.EXTEND_PAD)
+        cr.paint()
+        cr.set_source_rgba(0, 0, 0, 0.32 * p)
+        cr.paint()
+        cr.restore()
+
+        edge_y = (height * (1.0 - p)) if vdir > 0 else (height * p)
+        cr.save()
+        cr.rectangle(0, edge_y if vdir > 0 else 0, width, (height - edge_y) if vdir > 0 else edge_y)
+        cr.clip()
+        cr.translate(width * 0.5, height * 0.5 + vdir * (1.0 - p) * height * 0.14)
+        cr.scale(1.035 - 0.035 * p, 1.035 - 0.035 * p)
+        cr.translate(-width * 0.5, -height * 0.5)
+        cr.set_source_surface(self.new_wp_surf, 0, 0)
+        cr.get_source().set_extend(cairo.EXTEND_PAD)
+        cr.paint()
+        cr.restore()
+
+        sh_a = math.sin(raw_t * math.pi) * 0.35
+        if sh_a > 0.01:
+            sh = cairo.LinearGradient(0, edge_y - vdir * 32.0, 0, edge_y)
+            sh.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.0)
+            sh.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, sh_a)
+            cr.set_source(sh)
+            cr.paint()
+
+    def _draw_trans_p3(self, cr, width, height, p, raw_t):
+        hdir = getattr(self, "trans_dir", 1.0)
+        cr.save()
+        cr.set_source_surface(self.old_wp_surf, 0, 0)
+        cr.paint()
+        cr.restore()
+
+        skew = height * 0.30 * hdir
+        start_x = 0 if hdir > 0 else width
+        cut_x = (-abs(skew) + (width + abs(skew) * 2.4) * p) if hdir > 0 else (width + abs(skew) - (width + abs(skew) * 2.4) * p)
+        shard_x = cut_x + (70.0 * hdir * math.sin(raw_t * math.pi))
+        poly = [(start_x, 0), (cut_x, 0), (cut_x - skew, height), (start_x, height)]
+        shard = [(cut_x, 0), (shard_x, 0), (shard_x - skew, height), (cut_x - skew, height)]
+
+        cr.save()
+        cr.new_sub_path()
+        cr.move_to(*poly[0])
+        for pt in poly[1:]:
+            cr.line_to(*pt)
+        cr.close_path()
+        cr.clip()
+        sc = 1.035 - 0.035 * p
+        cr.translate(width * 0.5 + hdir * (1.0 - p) * 32.0, height * 0.5)
+        cr.scale(sc, sc)
+        cr.translate(-width * 0.5, -height * 0.5)
+        cr.set_source_surface(self.new_wp_surf, 0, 0)
+        cr.get_source().set_extend(cairo.EXTEND_PAD)
+        cr.paint()
+        cr.restore()
+
+        edge_a = math.sin(raw_t * math.pi)
+        if edge_a > 0.01:
+            rc, gc, bc = self.cur_stops[0]
+            cr.save()
+            cr.new_sub_path()
+            cr.move_to(*shard[0])
+            for pt in shard[1:]:
+                cr.line_to(*pt)
+            cr.close_path()
+            cr.set_source_rgba(min(1.0, rc * 0.4 + 0.25), min(1.0, gc * 0.4 + 0.55), 1.0, 0.22 * edge_a)
+            cr.fill()
+            cr.set_source_rgba(0.75, 0.96, 1.0, 0.80 * edge_a)
+            cr.set_line_width(3.5)
+            cr.move_to(cut_x, 0)
+            cr.line_to(cut_x - skew, height)
+            cr.stroke()
+            cr.restore()
+
+    def _draw_trans_p5(self, cr, width, height, p, raw_t):
+        ang = getattr(self, "trans_angle", -0.32)
+        cr.save()
+        cr.set_source_surface(self.old_wp_surf, 0, 0)
+        cr.paint()
+        cr.restore()
+
+        diag = math.hypot(width, height)
+        band = diag * 0.58 * p
+        cx_m, cy_m = width * 0.5, height * 0.5
+        cr.save()
+        cr.translate(cx_m, cy_m)
+        cr.rotate(ang)
+        cr.rectangle(-diag, -band, diag * 2.0, band * 2.0)
+        cr.rotate(-ang)
+        sc = 1.045 - 0.045 * p
+        cr.scale(sc, sc)
+        cr.translate(-cx_m, -cy_m)
+        cr.clip()
+        cr.set_source_surface(self.new_wp_surf, 0, 0)
+        cr.get_source().set_extend(cairo.EXTEND_PAD)
+        cr.paint()
+        cr.restore()
+
+        edge_a = math.sin(raw_t * math.pi)
+        if edge_a > 0.01:
+            cr.save()
+            cr.translate(cx_m, cy_m)
+            cr.rotate(ang)
+            for y_line in (-band, band):
+                for rgba, lw, yk in (((0.04, 0.04, 0.06, 0.85), 12.0, 1.0), ((1.0, 0.14, 0.22, 0.92), 5.0, 1.0), ((1.0, 1.0, 1.0, 0.65), 1.6, 0.96)):
+                    cr.set_source_rgba(rgba[0], rgba[1], rgba[2], rgba[3] * edge_a)
+                    cr.set_line_width(lw)
+                    cr.move_to(-diag, y_line * yk)
+                    cr.line_to(diag, y_line * yk)
+                    cr.stroke()
+            cr.restore()
+
+    def draw_wallpaper_transition(self, cr, width, height):
+        trans_ms = max(120.0, float(APP_SETTINGS.get("wp_trans_ms", TRANSITION_MS)))
+        raw_t = min(1.0, (time.monotonic() - self.trans_start) * 1000.0 / trans_ms)
+        p, fade = ease_out_expo(raw_t), ease_in_out_cubic(raw_t)
+
+        if self.old_wp_surf is None or self.trans_mode == "fade":
+            cr.save()
+            if self.old_wp_surf is not None:
+                cr.set_source_surface(self.old_wp_surf, 0, 0)
+                cr.paint_with_alpha(1.0 - fade)
+            sc = (1.015 - 0.015 * p) if self.old_wp_surf is not None else (1.05 - 0.05 * p)
+            cr.translate(width * 0.5, height * 0.5)
+            cr.scale(sc, sc)
+            cr.translate(-width * 0.5, -height * 0.5)
+            cr.set_source_surface(self.new_wp_surf, 0, 0)
+            cr.paint_with_alpha(fade)
+            cr.restore()
+            return
+
+        if self.trans_mode in ("parallax_left", "parallax_right"):
+            self._draw_trans_parallax_h(cr, width, height, p, fade, raw_t)
+        elif self.trans_mode == "parallax_up":
+            self._draw_trans_parallax_v(cr, width, height, p, fade, raw_t)
+        elif self.trans_mode == "p3_wipe":
+            self._draw_trans_p3(cr, width, height, p, raw_t)
+        elif self.trans_mode == "p5_cut":
+            self._draw_trans_p5(cr, width, height, p, raw_t)
+        else:
+            cr.save()
+            cr.translate(width * 0.5, height * 0.5)
+            cr.scale(1.0 - 0.06 * p, 1.0 - 0.06 * p)
+            cr.translate(-width * 0.5, -height * 0.5)
+            cr.set_source_surface(self.old_wp_surf, 0, 0)
+            cr.get_source().set_extend(cairo.EXTEND_PAD)
+            cr.paint()
+            cr.set_source_rgba(0, 0, 0, 0.25 * math.sin(raw_t * math.pi))
+            cr.paint()
+            cr.restore()
+            cr.save()
+            cr.translate(width * 0.5, height * 0.5)
+            cr.scale(1.08 - 0.08 * p, 1.08 - 0.08 * p)
+            cr.translate(-width * 0.5, -height * 0.5)
+            cr.set_source_surface(self.new_wp_surf, 0, 0)
+            cr.paint_with_alpha(fade)
+            cr.restore()
+
+    def on_draw(self, widget, cr):
+        cr.save()
+        cr.set_operator(cairo.OPERATOR_CLEAR)
+        cr.paint()
+        cr.restore()
+
+        width = widget.get_allocated_width()
+        height = widget.get_allocated_height()
+        if width <= 0 or height <= 0:
+            return False
+
+        if self.trans_active and self.new_wp_surf is not None:
+            self.draw_wallpaper_transition(cr, width, height)
+        elif self.last_wp_surf is not None:
+            cr.set_source_surface(self.last_wp_surf, 0, 0)
+            cr.paint()
+
+        if self.eq_vis_main > 0.01:
+            draw_equalizer_bars(cr, width, height, self.smooth, self.color_at, from_top=False, vis=self.eq_vis_main)
+        return False
+
+
+def main():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    win = CavaOverlay()
+    win.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()
