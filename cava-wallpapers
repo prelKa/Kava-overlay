@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Wallpaper palette indexer & manager for cava-overlay."""
+
+import argparse
+from collections import Counter
+import colorsys
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import GdkPixbuf  # noqa: E402
+
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+
+
+def detect_wallpaper_dir():
+    for cand in ("~/Изображения/Wallpapers", "~/Pictures/Wallpapers"):
+        p = os.path.expanduser(cand)
+        if os.path.isdir(p):
+            return p
+    try:
+        out = subprocess.check_output(["xdg-user-dir", "PICTURES"], text=True, timeout=1).strip()
+        if out:
+            return os.path.join(out, "Wallpapers")
+    except Exception:
+        pass
+    return os.path.expanduser("~/Pictures/Wallpapers")
+
+
+def extract_file_palette(path):
+    pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, 48, 48, False)
+    if pixbuf is None:
+        return [[0.5, 0.5, 0.6]] * 5
+    n_ch = pixbuf.get_n_channels()
+    rowstride = pixbuf.get_rowstride()
+    pixels = pixbuf.get_pixels()
+    w, h = pixbuf.get_width(), pixbuf.get_height()
+
+    buckets = Counter()
+    for y in range(h):
+        rs = y * rowstride
+        for x in range(w):
+            idx = rs + x * n_ch
+            r, g, b = pixels[idx], pixels[idx + 1], pixels[idx + 2]
+            mx, mn = max(r, g, b), min(r, g, b)
+            qr, qg, qb = (r // 24) * 24 + 12, (g // 24) * 24 + 12, (b // 24) * 24 + 12
+            if mx < 20:
+                qr, qg, qb = 10, 10, 14
+            sat = (mx - mn) / 255.0
+            buckets[(qr, qg, qb)] += 1.0 + sat * 1.6
+
+    if not buckets:
+        return [[0.5, 0.5, 0.6]] * 5
+
+    chosen = []
+    for (r, g, b), _ in buckets.most_common(40):
+        col = [round(r / 255.0, 4), round(g / 255.0, 4), round(b / 255.0, 4)]
+        if all(sum((col[i] - c[i]) ** 2 for i in range(3)) > 0.035 for c in chosen):
+            chosen.append(col)
+        if len(chosen) == 5:
+            break
+    while len(chosen) < 5:
+        chosen.append(chosen[-1] if chosen else [0.5, 0.5, 0.6])
+    return chosen
+
+
+def cmd_index(wp_dir, force=False):
+    os.makedirs(wp_dir, exist_ok=True)
+    index_path = os.path.join(wp_dir, "index.json")
+    existing = {}
+    if not force and os.path.exists(index_path):
+        try:
+            with open(index_path, "r", encoding="utf-8") as f:
+                existing = json.load(f)
+        except Exception:
+            existing = {}
+
+    files = sorted(f for f in os.listdir(wp_dir) if f.lower().endswith(IMAGE_EXTS))
+    new_index = {}
+    added = 0
+    for fname in files:
+        fpath = os.path.join(wp_dir, fname)
+        if not force and fname in existing and isinstance(existing[fname], list) and len(existing[fname]) >= 3:
+            new_index[fname] = existing[fname]
+        else:
+            try:
+                new_index[fname] = extract_file_palette(fpath)
+                added += 1
+                print(f"  + {fname}")
+            except Exception as e:
+                print(f"  ! {fname}: {e}", file=sys.stderr)
+
+    with open(index_path, "w", encoding="utf-8") as f:
+        json.dump(new_index, f, ensure_ascii=False, indent=2)
+    print(f"Проиндексировано обоев: {len(new_index)} (обновлено: {added}) -> {index_path}")
+
+
+def cmd_add(wp_dir, sources):
+    os.makedirs(wp_dir, exist_ok=True)
+    copied = 0
+    for src in sources:
+        src = os.path.expanduser(src)
+        if os.path.isdir(src):
+            for fname in sorted(os.listdir(src)):
+                if fname.lower().endswith(IMAGE_EXTS):
+                    shutil.copy2(os.path.join(src, fname), os.path.join(wp_dir, fname))
+                    copied += 1
+        elif os.path.isfile(src) and src.lower().endswith(IMAGE_EXTS):
+            shutil.copy2(src, os.path.join(wp_dir, os.path.basename(src)))
+            copied += 1
+    print(f"Скопировано файлов: {copied}")
+    cmd_index(wp_dir)
+
+
+def cmd_list(wp_dir):
+    index_path = os.path.join(wp_dir, "index.json")
+    if not os.path.exists(index_path):
+        print(f"Индекс не найден: {index_path}. Запустите: cava-wallpapers index")
+        return
+    with open(index_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    for i, (fname, cols) in enumerate(data.items(), 1):
+        hexes = " ".join(
+            f"#{int(c[0]*255):02x}{int(c[1]*255):02x}{int(c[2]*255):02x}" for c in cols[:3]
+        )
+        print(f"{i:2d}. {fname}  [{hexes}]")
+
+
+def cmd_set(wp_dir, target):
+    path = os.path.expanduser(target)
+    if not os.path.isfile(path):
+        path = os.path.join(wp_dir, target)
+    if not os.path.isfile(path):
+        print(f"Файл не найден: {target}", file=sys.stderr)
+        sys.exit(1)
+    if shutil.which("plasma-apply-wallpaperimage"):
+        subprocess.run(["plasma-apply-wallpaperimage", path], check=False)
+    elif shutil.which("swww"):
+        subprocess.run(["swww", "img", path], check=False)
+    else:
+        print("Не найден plasma-apply-wallpaperimage или swww", file=sys.stderr)
+        sys.exit(1)
+    print(f"Обои установлены: {path}")
+
+
+def main():
+    default_dir = detect_wallpaper_dir()
+    parser = argparse.ArgumentParser(description="Менеджер обоев и палитр для cava-overlay")
+    parser.add_argument("--dir", default=default_dir, help=f"Папка с обоями (по умолчанию: {default_dir})")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_idx = sub.add_parser("index", help="Проиндексировать обои и создать index.json")
+    p_idx.add_argument("-f", "--force", action="store_true", help="Переиндексировать все файлы заново")
+    p_add = sub.add_parser("add", help="Добавить файлы или папку с обоями и проиндексировать")
+    p_add.add_argument("paths", nargs="+", help="Файлы или папки с изображениями")
+    sub.add_parser("list", help="Показать список проиндексированных обоев")
+    p_set = sub.add_parser("set", help="Установить обои вручную")
+    p_set.add_argument("file", help="Имя файла или путь к обоям")
+
+    args = parser.parse_args()
+    if args.cmd == "index":
+        cmd_index(args.dir, force=args.force)
+    elif args.cmd == "add":
+        cmd_add(args.dir, args.paths)
+    elif args.cmd == "list":
+        cmd_list(args.dir)
+    elif args.cmd == "set":
+        cmd_set(args.dir, args.file)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,632 @@
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import hmac
+import json
+import os
+import re
+import struct
+import time
+import urllib.parse
+import urllib.request
+
+from .config import APP_SETTINGS, SECRETS_PATH, SPICY_KEY_PATH, log
+from .lyrics_models import LyricLine, LyricsResult
+from .lyrics_parser import (
+    CLEAN_TITLE_RE,
+    INST_ONLY_RE,
+    SPEED_MODS,
+    VARIANT_TAG_RE,
+    align_lines_to_reference,
+    anchor_spans_to_text,
+    finalize_line_durations,
+    lines_text_match,
+    parse_lrc,
+    parse_ttml_lyrics,
+    parse_ttml_time,
+    pick_lrclib_match,
+    plain_to_lines,
+    scale_lines,
+    split_bg_vocal,
+    timing_matches_reference,
+)
+
+_HEADERS = {"User-Agent": "cava-overlay/2.0"}
+_BROWSER_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+_INST_TITLE_RE = re.compile(r"\b(inst\.?|inst\s+ver\.?|instrumental|karaoke|minus|off\s+vocal)\b", re.I)
+
+_SP_TOKEN_CACHE: dict[str, object] = {"token": "", "exp": 0.0, "sp_dc": ""}
+_SP_TOTP_CACHE: dict[str, object] = {"ver": None, "secret": None, "fetched_at": 0.0}
+
+
+def _http_get_json(url: str, headers: dict[str, str] | None = None, timeout: float = 4.5):
+    req = urllib.request.Request(url, headers=headers or _HEADERS)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.load(resp)
+
+
+def _get_spicy_api_key() -> str:
+    key = os.environ.get("SPICY_LYRICS_API_KEY", "").strip()
+    if key:
+        return key
+    try:
+        with open(SPICY_KEY_PATH, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _extract_spotify_id(track_id: str) -> str:
+    if not track_id:
+        return ""
+    m = re.search(r"([A-Za-z0-9]{22})$", str(track_id))
+    return m.group(1) if m else ""
+
+
+def _get_spotify_sp_dc() -> str:
+    val = os.environ.get("SPOTIFY_SP_DC", "").strip()
+    if val:
+        return val
+    try:
+        with open(SECRETS_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return str(data.get("sp_dc") or "").strip()
+    except OSError:
+        pass
+    except Exception as exc:
+        log.debug("Failed to read secrets.json: %s", exc)
+    return ""
+
+
+def _gen_spotify_totp(secret_bytes: bytes, ts: float) -> str:
+    counter = int(ts // 30)
+    msg = struct.pack(">Q", counter)
+    h = hmac.new(secret_bytes, msg, hashlib.sha1).digest()
+    off = h[-1] & 0x0F
+    code = (struct.unpack(">I", h[off : off + 4])[0] & 0x7FFFFFFF) % 1000000
+    return f"{code:06d}"
+
+
+def _get_spotify_totp_secret() -> tuple[object, bytes | None]:
+    now = time.time()
+    cached_secret = _SP_TOTP_CACHE["secret"]
+    if cached_secret and (now - float(_SP_TOTP_CACHE["fetched_at"]) < 21600):
+        return _SP_TOTP_CACHE["ver"], cached_secret  # type: ignore[return-value]
+    try:
+        secrets = _http_get_json(
+            "https://code.thetadev.de/ThetaDev/spotify-secrets/raw/branch/main/secrets/secretBytes.json",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=4.5,
+        )
+        latest = secrets[-1]
+        ver = latest["version"]
+        raw_bytes = latest["secret"]
+        transformed = bytes([b ^ ((i % 33) + 9) for i, b in enumerate(raw_bytes)])
+        joined = "".join(str(x) for x in transformed).encode("ascii")
+        _SP_TOTP_CACHE.update({"ver": ver, "secret": joined, "fetched_at": now})
+        return ver, joined
+    except Exception as exc:
+        log.debug("Spotify TOTP secret fetch failed: %s", exc)
+        return _SP_TOTP_CACHE["ver"], cached_secret  # type: ignore[return-value]
+
+
+def _get_spotify_access_token() -> str:
+    sp_dc = _get_spotify_sp_dc()
+    if not sp_dc:
+        return ""
+    now = time.time()
+    if _SP_TOKEN_CACHE["token"] and _SP_TOKEN_CACHE["sp_dc"] == sp_dc and now < float(_SP_TOKEN_CACHE["exp"]) - 60:
+        return str(_SP_TOKEN_CACHE["token"])
+    try:
+        ver, secret = _get_spotify_totp_secret()
+        if not ver or not secret:
+            return ""
+        st = _http_get_json("https://open.spotify.com/api/server-time", headers={"User-Agent": _BROWSER_UA}, timeout=4.5)["serverTime"]
+        code_c = _gen_spotify_totp(secret, int(time.time()))
+        code_s = _gen_spotify_totp(secret, st)
+        url = (
+            f"https://open.spotify.com/api/token?reason=init&productType=web-player"
+            f"&totp={code_c}&totpServer={code_s}&totpVer={ver}"
+        )
+        data = _http_get_json(
+            url,
+            headers={"Cookie": f"sp_dc={sp_dc}", "App-Platform": "WebPlayer", "User-Agent": _BROWSER_UA},
+            timeout=4.5,
+        )
+        tok = str(data.get("accessToken") or "").strip()
+        exp_ms = float(data.get("accessTokenExpirationTimestampMs") or 0)
+        if tok and not data.get("isAnonymous", False):
+            _SP_TOKEN_CACHE.update({
+                "token": tok,
+                "exp": exp_ms / 1000.0 if exp_ms > 0 else (now + 1800.0),
+                "sp_dc": sp_dc,
+            })
+            return tok
+    except Exception as exc:
+        log.debug("Spotify token fetch failed: %s", exc)
+    return ""
+
+
+def fetch_spotify_official_lyrics(track_id: str) -> tuple[list[LyricLine] | str, bool] | None:
+    sp_id = _extract_spotify_id(track_id)
+    if not sp_id:
+        return None
+    tok = _get_spotify_access_token()
+    if not tok:
+        return None
+    try:
+        url = (
+            f"https://spclient.wg.spotify.com/color-lyrics/v2/track/{sp_id}"
+            "?format=json&vocalRemoval=false&market=from_token"
+        )
+        payload = _http_get_json(
+            url,
+            headers={"Authorization": f"Bearer {tok}", "App-Platform": "WebPlayer", "User-Agent": _BROWSER_UA},
+            timeout=4.5,
+        )
+        lyr = payload.get("lyrics") or {}
+        sync_type = lyr.get("syncType")
+        raw_lines = lyr.get("lines") or []
+        if not raw_lines:
+            return None
+        if sync_type == "LINE_SYNCED":
+            lines: list[LyricLine] = []
+            for item in raw_lines:
+                st = float(item.get("startTimeMs") or 0.0) / 1000.0
+                txt = (item.get("words") or "").strip()
+                main_txt, bg_txt = split_bg_vocal(txt)
+                if INST_ONLY_RE.match(main_txt):
+                    main_txt, bg_txt = "", ""
+                lines.append(LyricLine(start=st, text=main_txt, bg_text=bg_txt))
+            if lines:
+                return finalize_line_durations(lines, add_instrumental_breaks=True), True
+        elif sync_type == "UNSYNCED":
+            plain = "\n".join(
+                (item.get("words") or "").strip()
+                for item in raw_lines
+                if (item.get("words") or "").strip()
+            )
+            if plain:
+                return plain, False
+    except Exception as exc:
+        log.debug("Spotify official lyrics failed for %s: %s", sp_id, exc)
+    return None
+
+
+def fetch_spicy_lyrics(track_id: str) -> LyricsResult | None:
+    sp_id = _extract_spotify_id(track_id)
+    api_key = _get_spicy_api_key()
+    if not sp_id or not api_key:
+        return None
+    try:
+        url = f"https://api.spicylyrics.org/v1/lyrics/{sp_id}"
+        payload = _http_get_json(
+            url,
+            headers={"Authorization": f"Bearer {api_key}", "User-Agent": "cava-overlay/2.0"},
+            timeout=4.5,
+        )
+        body = payload.get("Body") or payload
+        ltype = body.get("Type")
+        content = body.get("Content") or []
+        lines: list[LyricLine] = []
+        is_word = ltype == "Syllable"
+        for line in content:
+            if line.get("Type") not in ("Line", None):
+                continue
+            st = float(line.get("StartTime") or 0.0)
+            syls = line.get("Syllables") or line.get("Words") or []
+            if is_word and syls:
+                parts: list[str] = []
+                raw_spans: list[tuple[float, float, str]] = []
+                for s in syls:
+                    wtxt = s.get("Text") or ""
+                    if not wtxt:
+                        continue
+                    wst = float(s.get("StartTime") or st)
+                    wend = max(wst + 0.04, float(s.get("EndTime") or (wst + 0.2)))
+                    if not s.get("IsPartOfWord", False) and parts:
+                        parts.append(" ")
+                    parts.append(wtxt)
+                    raw_spans.append((wst, wend, wtxt))
+                full_txt = "".join(parts).strip()
+                main_txt, bg_txt = split_bg_vocal(full_txt)
+                if INST_ONLY_RE.match(main_txt):
+                    main_txt, bg_txt = "", ""
+                words = anchor_spans_to_text(raw_spans, main_txt) if main_txt else []
+                lines.append(LyricLine(start=st, text=main_txt, words=words, bg_text=bg_txt))
+            else:
+                txt = (line.get("Text") or "").strip()
+                main_txt, bg_txt = split_bg_vocal(txt)
+                if INST_ONLY_RE.match(main_txt):
+                    main_txt, bg_txt = "", ""
+                lines.append(LyricLine(start=st, text=main_txt, bg_text=bg_txt))
+        if lines:
+            return LyricsResult(
+                lines=finalize_line_durations(lines, add_instrumental_breaks=True),
+                is_synced=(ltype != "Static"),
+                is_word_synced=is_word and any(ln.has_real_words for ln in lines),
+                source="spicy-word" if is_word else "spicy-line",
+            )
+    except Exception as exc:
+        log.debug("Spicy lyrics failed for %s: %s", sp_id, exc)
+    return None
+
+
+def fetch_betterlyrics(artist: str, title: str, album: str, duration_s: float) -> LyricsResult | None:
+    if not artist or not title:
+        return None
+    clean_title = CLEAN_TITLE_RE.sub("", title).strip() or title
+    attempts = [
+        (title, album or "", int(duration_s or 0)),
+        (clean_title, "", 0),
+    ]
+    line_fb: LyricsResult | None = None
+    for q_title, q_album, q_dur in attempts:
+        try:
+            url = (
+                "https://api.betterlyrics.org/getLyrics"
+                f"?s={urllib.parse.quote(q_title)}"
+                f"&a={urllib.parse.quote(artist)}"
+                f"&al={urllib.parse.quote(q_album)}"
+                f"&d={q_dur}"
+            )
+            data = _http_get_json(url, timeout=4.5)
+            if isinstance(data, dict) and data.get("ttml"):
+                lines, is_word = parse_ttml_lyrics(data["ttml"], duration_s=duration_s)
+                if lines:
+                    res = LyricsResult(
+                        lines=lines,
+                        is_synced=True,
+                        is_word_synced=is_word,
+                        source="betterlyrics-word" if is_word else "betterlyrics-line",
+                    )
+                    if is_word:
+                        return res
+                    if line_fb is None:
+                        line_fb = res
+        except Exception as exc:
+            log.debug("BetterLyrics failed for %s - %s: %s", artist, q_title, exc)
+    return line_fb
+
+
+def fetch_lyricsplus(artist: str, title: str, album: str, duration_s: float) -> LyricsResult | None:
+    clean_title = CLEAN_TITLE_RE.sub("", title).strip() or title
+    data = None
+    attempts = [
+        (title, album or ""),
+        (clean_title, album or "") if clean_title != title else None,
+        (clean_title, "") if album else None,
+    ]
+    for item in attempts:
+        if item is None:
+            continue
+        q_title, q_album = item
+        try:
+            url = (
+                "https://lyricsplus.binimum.org/v2/lyrics/get"
+                f"?title={urllib.parse.quote(q_title)}"
+                f"&artist={urllib.parse.quote(artist)}"
+                f"&album={urllib.parse.quote(q_album)}"
+                f"&duration={int(duration_s or 0)}"
+            )
+            cand = _http_get_json(url, timeout=4.0)
+            if cand and cand.get("lyrics"):
+                data = cand
+                break
+        except Exception as exc:
+            log.debug("LyricsPlus failed for %s - %s: %s", artist, q_title, exc)
+    if not data:
+        return None
+
+    meta = data.get("metadata") or {}
+    meta_artist = (meta.get("artist") or "").strip().lower()
+    req_artist = (artist or "").strip().lower()
+    if req_artist and meta_artist:
+        a_req = re.sub(r"[^a-zа-яё0-9]+", "", req_artist)
+        a_got = re.sub(r"[^a-zа-яё0-9]+", "", meta_artist)
+        if a_req and a_got and (a_req not in a_got and a_got not in a_req):
+            return None
+
+    meta_title = meta.get("title") or ""
+    req_variants = {v.lower() for v in VARIANT_TAG_RE.findall(title)}
+    got_variants = {v.lower() for v in VARIANT_TAG_RE.findall(meta_title)}
+    if got_variants - req_variants:
+        return None
+
+    meta_dur = meta.get("duration")
+    total_dur_raw = meta.get("totalDuration")
+    if not meta_dur and total_dur_raw:
+        meta_dur = parse_ttml_time(str(total_dur_raw))
+    is_vocal_end_only = False
+    if not meta_dur:
+        sparts = meta.get("songParts") or []
+        if sparts and isinstance(sparts[-1], dict):
+            pdur = float(sparts[-1].get("time") or 0) + float(sparts[-1].get("duration") or 0)
+            if pdur > 1000:
+                meta_dur = pdur / 1000.0
+                is_vocal_end_only = True
+    if duration_s and meta_dur:
+        dur_f = float(duration_s)
+        md_f = float(meta_dur)
+        if is_vocal_end_only:
+            if md_f > dur_f + 12 or md_f < dur_f * 0.45:
+                return None
+        elif abs(md_f - dur_f) > 12:
+            return None
+
+    ltype = data.get("type")
+    if ltype not in ("Word", "Line"):
+        return None
+
+    is_word = ltype == "Word"
+    parsed: list[LyricLine] = []
+    for item in data.get("lyrics") or []:
+        st = float(item.get("time") or 0) / 1000.0
+        dur = float(item.get("duration") or 0) / 1000.0
+        syls = item.get("syllabus") or []
+        raw_spans: list[tuple[float, float, str]] = []
+        if is_word and syls:
+            for s in syls:
+                wtxt = s.get("text") or ""
+                if not wtxt:
+                    continue
+                wt = float(s.get("time") or 0) / 1000.0
+                wd = max(40.0, float(s.get("duration") or 0)) / 1000.0
+                raw_spans.append((wt, wt + wd, wtxt))
+            full_txt = (item.get("text") or "".join(w[2] for w in raw_spans)).strip()
+        else:
+            full_txt = (item.get("text") or "").strip()
+
+        main_txt, bg_txt = split_bg_vocal(full_txt)
+        if INST_ONLY_RE.match(main_txt):
+            main_txt, bg_txt = "", ""
+
+        main_raw = raw_spans
+        bg_raw: list[tuple[float, float, str]] = []
+        if raw_spans and bg_txt and main_txt:
+            trimmed: list[tuple[float, float, str]] = []
+            acc_len = 0
+            target_len = len(main_txt)
+            for wt, wend, wtxt in raw_spans:
+                if acc_len < target_len:
+                    trimmed.append((wt, wend, wtxt))
+                    acc_len += len(wtxt)
+                else:
+                    bg_raw.append((wt, wend, wtxt))
+            main_raw = trimmed
+            if main_raw:
+                dur = max(0.3, main_raw[-1][1] - st)
+
+        if len(main_raw) >= 2 and (main_raw[1][0] - main_raw[0][0]) > 3.5 and (main_raw[0][1] - main_raw[0][0]) > 3.5:
+            lead_dur = min(0.85, max(0.35, len(main_raw[0][2].strip()) * 0.18 + 0.25))
+            new_w0_start = max(main_raw[0][0], main_raw[1][0] - lead_dur)
+            main_raw[0] = (new_w0_start, min(main_raw[0][1], main_raw[1][0]), main_raw[0][2])
+            st = new_w0_start
+            dur = max(0.3, main_raw[-1][1] - st)
+
+        words = anchor_spans_to_text(main_raw, main_txt) if (is_word and main_raw and main_txt) else []
+        bg_words = anchor_spans_to_text(bg_raw, bg_txt) if (is_word and bg_raw and bg_txt) else []
+        end_t = (st + dur) if dur > 0 else None
+        parsed.append(LyricLine(start=st, end=end_t, text=main_txt, words=words, bg_text=bg_txt, bg_words=bg_words))
+
+    if not parsed:
+        return None
+    lines = finalize_line_durations(parsed, add_instrumental_breaks=True)
+    if got_variants == set() and (req_variants & SPEED_MODS) and duration_s and meta_dur and float(meta_dur) > 10:
+        t_scale = float(duration_s) / float(meta_dur)
+        if 0.65 <= t_scale <= 1.45:
+            lines = scale_lines(lines, t_scale)
+    return LyricsResult(
+        lines=lines,
+        is_synced=True,
+        is_word_synced=is_word and any(ln.has_real_words for ln in lines),
+        source="lyricsplus-word" if is_word else "lyricsplus-line",
+    )
+
+
+def fetch_lrclib(artist: str, title: str, album: str, duration_s: float) -> tuple[LyricsResult | None, str | None]:
+    clean_title = CLEAN_TITLE_RE.sub("", title).strip() or title
+    req_speed_mods = {v.lower() for v in VARIANT_TAG_RE.findall(title)} & SPEED_MODS
+    plain_fb: str | None = None
+    line_fb: LyricsResult | None = None
+
+    try:
+        url = (
+            "https://lrclib.net/api/get"
+            f"?artist_name={urllib.parse.quote(artist)}"
+            f"&track_name={urllib.parse.quote(title)}"
+            f"&album_name={urllib.parse.quote(album)}"
+            f"&duration={int(duration_s or 0)}"
+        )
+        data = _http_get_json(url, timeout=4.5)
+        if isinstance(data, dict):
+            if data.get("syncedLyrics"):
+                lines, is_word = parse_lrc(data["syncedLyrics"])
+                mdur = float(data.get("duration") or 0)
+                if req_speed_mods and duration_s and mdur > 10:
+                    sc = float(duration_s) / mdur
+                    if 0.65 <= sc <= 1.45:
+                        lines = scale_lines(lines, sc)
+                res = LyricsResult(
+                    lines=lines,
+                    is_synced=True,
+                    is_word_synced=is_word,
+                    source="lrclib-word" if is_word else "lrclib-line",
+                )
+                if is_word:
+                    return res, plain_fb
+                line_fb = res
+            if data.get("plainLyrics"):
+                plain_fb = data["plainLyrics"]
+    except Exception as exc:
+        log.debug("LRCLIB exact get failed for %s - %s: %s", artist, title, exc)
+
+    if line_fb is None:
+        try:
+            url = f"https://lrclib.net/api/search?q={urllib.parse.quote(f'{artist} {clean_title}')}"
+            results = _http_get_json(url, timeout=4.5)
+            if isinstance(results, list):
+                synced, plain = pick_lrclib_match(results, artist, clean_title, album, duration_s, max_dur_diff=8)
+                if synced:
+                    lines, is_word = parse_lrc(synced)
+                    res = LyricsResult(
+                        lines=lines,
+                        is_synced=True,
+                        is_word_synced=is_word,
+                        source="lrclib-word" if is_word else "lrclib-line",
+                    )
+                    if is_word:
+                        return res, plain_fb
+                    line_fb = res
+                elif req_speed_mods and duration_s:
+                    for item in results:
+                        if item.get("syncedLyrics") and float(item.get("duration") or 0) > 10:
+                            it_vars = {v.lower() for v in VARIANT_TAG_RE.findall(item.get("trackName") or "")}
+                            if not (it_vars & SPEED_MODS):
+                                sc = float(duration_s) / float(item["duration"])
+                                if 0.65 <= sc <= 1.45:
+                                    lines, is_word = parse_lrc(item["syncedLyrics"])
+                                    line_fb = LyricsResult(
+                                        lines=scale_lines(lines, sc),
+                                        is_synced=True,
+                                        is_word_synced=is_word,
+                                        source="lrclib-scaled",
+                                    )
+                                    break
+                if plain and not plain_fb:
+                    plain_fb = plain
+        except Exception as exc:
+            log.debug("LRCLIB search failed for %s - %s: %s", artist, clean_title, exc)
+
+    return line_fb, plain_fb
+
+
+def fetch_synced_lyrics(
+    artist: str,
+    title: str,
+    album: str,
+    duration_s: float,
+    track_id: str = "",
+) -> LyricsResult:
+    t0 = time.monotonic()
+    if _INST_TITLE_RE.search(title or ""):
+        return LyricsResult(lines=[], is_synced=True, is_word_synced=False, source="instrumental")
+
+    use_word_sources = bool(APP_SETTINGS.get("use_lyricsplus", True))
+    use_lrclib = bool(APP_SETTINGS.get("use_lrclib", True))
+
+    sp_official = None
+    spicy_res = None
+    bl_res = None
+    lp_res = None
+    lrc_res = None
+    lrc_plain = None
+
+    with ThreadPoolExecutor(max_workers=5, thread_name_prefix="lyrics") as pool:
+        futs = {
+            "spotify": pool.submit(fetch_spotify_official_lyrics, track_id),
+            "spicy": pool.submit(fetch_spicy_lyrics, track_id) if _get_spicy_api_key() else None,
+            "betterlyrics": pool.submit(fetch_betterlyrics, artist, title, album, duration_s) if use_word_sources else None,
+            "lyricsplus": pool.submit(fetch_lyricsplus, artist, title, album, duration_s) if use_word_sources else None,
+            "lrclib": pool.submit(fetch_lrclib, artist, title, album, duration_s) if use_lrclib else None,
+        }
+        for name, fut in futs.items():
+            if fut is None:
+                continue
+            try:
+                val = fut.result(timeout=6.0)
+            except Exception as exc:
+                log.debug("Lyrics source %s error: %s", name, exc)
+                continue
+            if name == "spotify":
+                sp_official = val
+            elif name == "spicy":
+                spicy_res = val
+            elif name == "betterlyrics":
+                bl_res = val
+            elif name == "lyricsplus":
+                lp_res = val
+            elif name == "lrclib" and val is not None:
+                lrc_res, lrc_plain = val
+
+    sp_lines: list[LyricLine] | None = None
+    sp_plain: str | None = None
+    if sp_official is not None:
+        if sp_official[1]:
+            sp_lines = sp_official[0]  # type: ignore[assignment]
+        else:
+            sp_plain = sp_official[0]  # type: ignore[assignment]
+
+    def _matches_spotify(res: LyricsResult | None) -> bool:
+        if not res or not res.lines:
+            return False
+        if not sp_lines:
+            return True
+        if not lines_text_match(res.lines, sp_lines):
+            return False
+        ok = timing_matches_reference(res.lines, sp_lines)
+        if not ok:
+            log.info("Rejected %s: timestamps diverge from Spotify", res.source)
+        return ok
+
+    chosen: LyricsResult | None = None
+    if spicy_res and spicy_res.lines and spicy_res.is_word_synced:
+        chosen = spicy_res
+    elif bl_res and bl_res.is_word_synced and _matches_spotify(bl_res):
+        chosen = bl_res
+    elif lp_res and lp_res.is_word_synced and _matches_spotify(lp_res):
+        chosen = lp_res
+    elif lrc_res and lrc_res.is_word_synced and _matches_spotify(lrc_res):
+        chosen = lrc_res
+    elif sp_lines:
+        chosen = LyricsResult(lines=sp_lines, is_synced=True, is_word_synced=False, source="spotify-line")
+    elif spicy_res and spicy_res.lines:
+        chosen = spicy_res
+    elif bl_res and bl_res.lines:
+        chosen = bl_res
+    elif lp_res and lp_res.lines:
+        chosen = lp_res
+    elif lrc_res and lrc_res.lines:
+        chosen = lrc_res
+    elif lrc_plain:
+        chosen = LyricsResult(lines=plain_to_lines(lrc_plain, duration_s), is_synced=False, source="lrclib-plain")
+    elif sp_plain:
+        chosen = LyricsResult(lines=plain_to_lines(sp_plain, duration_s), is_synced=False, source="spotify-plain")
+    else:
+        chosen = LyricsResult(lines=[], is_synced=True, source="none")
+
+    if sp_lines and chosen.lines and chosen.is_synced and not chosen.source.startswith(("spotify", "spicy")):
+        aligned, med_dt, n_match = align_lines_to_reference(
+            chosen.lines,
+            sp_lines,
+            preserve_word_timing=chosen.is_word_synced,
+        )
+        if aligned is not chosen.lines:
+            chosen = LyricsResult(
+                lines=aligned,
+                is_synced=chosen.is_synced,
+                is_word_synced=chosen.is_word_synced,
+                source=chosen.source,
+            )
+            log.info(
+                "Aligned %s to Spotify master: offset=%+dms (matched=%d)",
+                chosen.source,
+                int(round(med_dt * 1000.0)),
+                n_match,
+            )
+
+    log.info(
+        "Lyrics for %s — %s: source=%s lines=%d word=%s (%.2fs)",
+        artist,
+        title,
+        chosen.source,
+        len(chosen.lines),
+        chosen.is_word_synced,
+        time.monotonic() - t0,
+    )
+    return chosen

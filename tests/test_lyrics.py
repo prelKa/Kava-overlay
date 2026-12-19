@@ -1,0 +1,227 @@
+import unittest
+
+from cava_overlay.lyrics_models import LyricLine, WordSpan
+from cava_overlay.lyrics_parser import (
+    align_lines_to_reference,
+    anchor_spans_to_text,
+    count_syllables,
+    estimate_track_pace,
+    line_sing_duration,
+    parse_lrc,
+    parse_ttml_lyrics,
+    pick_lrclib_match,
+    strip_corrupted_repeats,
+    synthesize_words_for_line,
+    timing_matches_reference,
+)
+
+
+class TestLyricsParsing(unittest.TestCase):
+    def test_word_span_progress(self) -> None:
+        sp = WordSpan(start=1.0, end=2.0, text="hello", char_start=0, char_end=5)
+        self.assertEqual(sp.progress_at(0.5), 0.0)
+        self.assertAlmostEqual(sp.progress_at(1.25), 0.25)
+        self.assertEqual(sp.progress_at(2.5), 1.0)
+
+    def test_cjk_syllables(self) -> None:
+        self.assertGreater(count_syllables("あいうえお"), 4.0)
+        self.assertGreater(count_syllables("漢字"), 2.0)
+        self.assertEqual(count_syllables("Christmas"), 2.0)
+
+    def test_enhanced_lrc_exact_words(self) -> None:
+        lrc = "[00:01.00]<00:01.00>Or <00:01.30>where <00:01.60>to <00:02.00>find <00:02.40>me"
+        lines, is_word = parse_lrc(lrc)
+        self.assertTrue(is_word)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0].text, "Or where to find me")
+        self.assertTrue(lines[0].has_real_words)
+        self.assertEqual(len(lines[0].words), 5)
+        self.assertAlmostEqual(lines[0].words[1].start, 1.30)
+        self.assertAlmostEqual(lines[0].words[1].end, 1.60)
+        self.assertEqual(lines[0].text[lines[0].words[1].char_start : lines[0].words[1].char_end], "where")
+
+    def test_standard_lrc_synthesizes_words(self) -> None:
+        lrc = "[00:01.00]Or where to find me\n[00:05.00]When I'm gone"
+        lines, is_word = parse_lrc(lrc)
+        self.assertFalse(is_word)
+        self.assertTrue(lines[0].is_synthetic_words)
+        self.assertGreaterEqual(len(lines[0].words), 5)
+        self.assertAlmostEqual(lines[0].words[0].start, 1.0)
+        self.assertLess(lines[0].words[-1].end, 5.0)
+
+    def test_ttml_word_and_bg_parsing(self) -> None:
+        ttml = (
+            '<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" '
+            'xmlns:ttm="http://www.w3.org/ns/ttml#metadata" itunes:timing="Word">'
+            '<body dur="0:10.000">'
+            '<p begin="1.000" end="4.000">'
+            '<span begin="1.000" end="1.500">Or</span> '
+            '<span begin="1.500" end="2.100">where</span> '
+            '<span begin="2.100" end="2.600">to</span>'
+            '<span ttm:role="x-bg"><span begin="2.700" end="3.500">oh</span></span>'
+            '</p></body></tt>'
+        )
+        lines, is_word = parse_ttml_lyrics(ttml, duration_s=10.0)
+        self.assertTrue(is_word)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0].text, "Or where to")
+        self.assertEqual(lines[0].bg_text, "(oh)")
+        self.assertTrue(lines[0].has_real_words)
+        self.assertEqual(len(lines[0].words), 3)
+        self.assertEqual(lines[0].words[2].text, "to")
+        self.assertAlmostEqual(lines[0].words[2].start, 2.1)
+        self.assertAlmostEqual(lines[0].words[2].end, 2.6)
+
+    def test_anchor_multi_syllable_word(self) -> None:
+        spans = anchor_spans_to_text([(0.0, 0.2, "be"), (0.2, 0.5, "lieve ")], "believe me")
+        self.assertEqual(len(spans), 2)
+        self.assertEqual((spans[0].char_start, spans[0].char_end), (0, 2))
+        self.assertEqual((spans[1].char_start, spans[1].char_end), (2, 7))
+
+    def test_synthesize_words_monotonic(self) -> None:
+        ws = synthesize_words_for_line("I need you now, more than you know", 10.0, 14.5)
+        self.assertEqual(len(ws), 8)
+        for a, b in zip(ws, ws[1:]):
+            self.assertLessEqual(a.end, b.start + 1e-6)
+
+    def test_lrclib_prefers_enhanced_lrc(self) -> None:
+        results = [
+            {
+                "artistName": "Roar",
+                "trackName": "Christmas Kids",
+                "albumName": "I Can't Handle Change",
+                "duration": 135,
+                "syncedLyrics": "[00:01.00]Plain synced line",
+            },
+            {
+                "artistName": "Roar",
+                "trackName": "Christmas Kids",
+                "albumName": "I Can't Handle Change",
+                "duration": 135,
+                "syncedLyrics": "[00:01.00]<00:01.00>Word <00:01.50>synced",
+            },
+        ]
+        syn, _plain = pick_lrclib_match(results, "Roar", "Christmas Kids", "I Can't Handle Change", 135)
+        self.assertIsNotNone(syn)
+        self.assertIn("<00:01.00>", syn)
+
+    def test_align_lines_to_spotify_master(self) -> None:
+        tp = [
+            LyricLine(start=1.0, end=3.0, text="First line here", words=[WordSpan(1.0, 2.0, "First", 0, 5)]),
+            LyricLine(start=4.0, end=6.0, text="Second line now", words=[WordSpan(4.0, 5.0, "Second", 0, 6)]),
+            LyricLine(start=7.0, end=9.0, text="Third line fades", words=[WordSpan(7.0, 8.0, "Third", 0, 5)]),
+            LyricLine(start=10.0, end=12.0, text="Unmatched bridge", words=[WordSpan(10.0, 11.0, "Unmatched", 0, 9)]),
+        ]
+        ref = [
+            LyricLine(start=1.6, text="First line here"),
+            LyricLine(start=4.6, text="Second line now"),
+            LyricLine(start=7.6, text="Third line fades"),
+        ]
+        aligned, shift, n_match = align_lines_to_reference(tp, ref)
+        self.assertEqual(n_match, 3)
+        self.assertAlmostEqual(shift, 0.6, places=2)
+        self.assertAlmostEqual(aligned[0].start, 1.6, places=2)
+        self.assertAlmostEqual(aligned[0].words[0].start, 1.6, places=2)
+        self.assertAlmostEqual(aligned[3].start, 10.6, places=2)
+
+    def test_word_timing_not_perturbed_by_small_spotify_jitter(self) -> None:
+        tp = [
+            LyricLine(start=1.00, end=3.0, text="First line here", words=[WordSpan(1.00, 2.0, "First", 0, 5)]),
+            LyricLine(start=4.00, end=6.0, text="Second line now", words=[WordSpan(4.00, 5.0, "Second", 0, 6)]),
+            LyricLine(start=7.00, end=9.0, text="Third line fades", words=[WordSpan(7.00, 8.0, "Third", 0, 5)]),
+        ]
+        ref = [
+            LyricLine(start=1.15, text="First line here"),
+            LyricLine(start=4.15, text="Second line now"),
+            LyricLine(start=7.15, text="Third line fades"),
+        ]
+        aligned, shift, _n = align_lines_to_reference(tp, ref, preserve_word_timing=True)
+        self.assertIs(aligned, tp)
+        self.assertEqual(shift, 0.0)
+
+    def test_short_line_not_stretched_across_long_gap(self) -> None:
+        lines = [
+            LyricLine(start=0.0, text="One two three four five six seven"),
+            LyricLine(start=3.0, text="Alpha beta gamma delta epsilon"),
+            LyricLine(start=6.0, text="Another medium vocal line here"),
+            LyricLine(start=9.0, text="And one more normal line today"),
+            LyricLine(start=12.0, text="Yes"),
+            LyricLine(start=18.0, text="Done"),
+        ]
+        pace = estimate_track_pace(lines)
+        self.assertIsNotNone(pace)
+        short_dur = line_sing_duration(6.0, "Yes", sec_per_unit=pace)
+        self.assertLess(short_dur, 2.0)
+
+    def test_ttml_allows_instrumental_outro(self) -> None:
+        ttml = (
+            '<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" itunes:timing="Word">'
+            '<body dur="1:58.995">'
+            '<p begin="10.000" end="13.000"><span begin="10.000" end="11.500">East</span> <span begin="11.500" end="13.000">Coast</span></p>'
+            '</body></tt>'
+        )
+        lines, is_word = parse_ttml_lyrics(ttml, duration_s=151.0)
+        self.assertTrue(is_word)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0].text, "East Coast")
+
+    def test_clipped_final_word_is_smoothed(self) -> None:
+        ttml = (
+            '<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" itunes:timing="Word">'
+            '<body dur="1:30.000">'
+            '<p begin="74.930" end="78.090">'
+            '<span begin="77.610" end="78.050">East</span> '
+            '<span begin="78.050" end="78.090">Coast</span>'
+            '</p>'
+            '<p begin="78.800" end="81.000"><span begin="78.800" end="79.400">Next</span></p>'
+            '</body></tt>'
+        )
+        lines, is_word = parse_ttml_lyrics(ttml, duration_s=90.0)
+        self.assertTrue(is_word)
+        coast = lines[0].words[-1]
+        self.assertGreater(coast.end - coast.start, 0.35)
+        self.assertLessEqual(coast.end, 78.71)
+
+    def test_timing_validator_rejects_broken_timestamps(self) -> None:
+        broken = [
+            LyricLine(start=0.40, text="I'mma kill this fool"),
+            LyricLine(start=1.67, text="I'mma kill this"),
+            LyricLine(start=2.21, text="All I wanted to do"),
+            LyricLine(start=3.02, text="Was sit and think about you"),
+        ]
+        spotify = [
+            LyricLine(start=17.60, text="I'mma kill this fool"),
+            LyricLine(start=54.51, text="I'mma kill this"),
+            LyricLine(start=56.04, text="All I wanted to do"),
+            LyricLine(start=58.10, text="Was sit and think about you"),
+        ]
+        self.assertFalse(timing_matches_reference(broken, spotify))
+        good = [
+            LyricLine(start=17.75, text="I'mma kill this fool"),
+            LyricLine(start=54.66, text="I'mma kill this"),
+            LyricLine(start=56.19, text="All I wanted to do"),
+            LyricLine(start=58.25, text="Was sit and think about you"),
+        ]
+        self.assertTrue(timing_matches_reference(good, spotify))
+
+    def test_strip_corrupted_single_word_repeats(self) -> None:
+        noisy = [
+            LyricLine(start=56.7, end=65.7, text="Time doesn't really exist"),
+            LyricLine(start=67.14, end=67.26, text="Time", words=[WordSpan(67.14, 67.26, "Time", 0, 4)]),
+            LyricLine(start=68.69, end=68.73, text="Time", words=[WordSpan(68.69, 68.73, "Time", 0, 4)]),
+            LyricLine(start=70.19, end=70.28, text="Time", words=[WordSpan(70.19, 70.28, "Time", 0, 4)]),
+            LyricLine(start=70.53, end=73.26, text="Time", words=[WordSpan(70.53, 73.26, "Time", 0, 4)]),
+        ]
+        cleaned = strip_corrupted_repeats(noisy)
+        self.assertEqual([ln.text for ln in cleaned], ["Time doesn't really exist"])
+
+        legit = [
+            LyricLine(start=1.0, end=1.6, text="Stay", words=[WordSpan(1.0, 1.6, "Stay", 0, 4)]),
+            LyricLine(start=2.0, end=2.6, text="Stay", words=[WordSpan(2.0, 2.6, "Stay", 0, 4)]),
+            LyricLine(start=3.0, end=3.6, text="Stay", words=[WordSpan(3.0, 3.6, "Stay", 0, 4)]),
+        ]
+        self.assertEqual(len(strip_corrupted_repeats(legit)), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,12 @@
+[Unit]
+Description=Transparent bottom-screen Cava Wayland overlay
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service
+
+[Service]
+ExecStart=%h/.local/bin/cava-overlay
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
