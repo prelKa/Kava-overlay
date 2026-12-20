@@ -1,6 +1,9 @@
 import unittest
+from unittest.mock import patch
 
-from cava_overlay.lyrics_models import LyricLine, WordSpan
+from cava_overlay.config import APP_SETTINGS
+from cava_overlay.lyrics_fetcher import _meta_title_matches, fetch_synced_lyrics, is_instrumental_title
+from cava_overlay.lyrics_models import LyricLine, LyricsResult, WordSpan
 from cava_overlay.lyrics_parser import (
     align_lines_to_reference,
     anchor_spans_to_text,
@@ -221,6 +224,49 @@ class TestLyricsParsing(unittest.TestCase):
             LyricLine(start=3.0, end=3.6, text="Stay", words=[WordSpan(3.0, 3.6, "Stay", 0, 4)]),
         ]
         self.assertEqual(len(strip_corrupted_repeats(legit)), 3)
+
+    def test_instrumental_title_detection(self) -> None:
+        self.assertFalse(is_instrumental_title("Karaoke Queen"))
+        self.assertFalse(is_instrumental_title("Minus One"))
+        self.assertFalse(is_instrumental_title("Normal"))
+        self.assertTrue(is_instrumental_title("Children (Instrumental)"))
+        self.assertTrue(is_instrumental_title("Track [Karaoke Version]"))
+        self.assertTrue(is_instrumental_title("Track - Off Vocal"))
+        self.assertTrue(is_instrumental_title("Track - Inst."))
+        self.assertTrue(is_instrumental_title("Track (Inst. Ver.)"))
+
+    def test_meta_title_matches(self) -> None:
+        self.assertFalse(_meta_title_matches("i hate u so much", "i hate u so much was a lie"))
+        self.assertFalse(_meta_title_matches("Stay", "Stay Away"))
+        self.assertTrue(_meta_title_matches("Mrs Magic (Strings Version)", "Mrs. Magic (Strings Version)"))
+        self.assertTrue(_meta_title_matches("Children - Dream Version", "Children"))
+
+    def test_word_sync_toggle_disables_spicy_and_word_lrc(self) -> None:
+        old_val = APP_SETTINGS.get("use_lyricsplus", True)
+        APP_SETTINGS["use_lyricsplus"] = False
+        word_lrc = LyricsResult(
+            lines=[LyricLine(start=1.0, end=3.0, text="Hello world", words=[WordSpan(1.0, 2.0, "Hello", 0, 5)])],
+            is_synced=True,
+            is_word_synced=True,
+            source="lrclib-word",
+        )
+        try:
+            with (
+                patch("cava_overlay.lyrics_fetcher._get_spicy_api_key", return_value="fake-key"),
+                patch("cava_overlay.lyrics_fetcher.fetch_spotify_official_lyrics", return_value=None),
+                patch("cava_overlay.lyrics_fetcher.fetch_spicy_lyrics") as m_spicy,
+                patch("cava_overlay.lyrics_fetcher.fetch_betterlyrics") as m_bl,
+                patch("cava_overlay.lyrics_fetcher.fetch_lyricsplus") as m_lp,
+                patch("cava_overlay.lyrics_fetcher.fetch_lrclib", return_value=(word_lrc, None)),
+            ):
+                res = fetch_synced_lyrics("Artist", "Song", "", 120.0, "spotify:track:1234567890123456789012")
+            m_spicy.assert_not_called()
+            m_bl.assert_not_called()
+            m_lp.assert_not_called()
+            self.assertFalse(res.is_word_synced)
+            self.assertEqual(res.source, "lrclib-line")
+        finally:
+            APP_SETTINGS["use_lyricsplus"] = old_val
 
 
 if __name__ == "__main__":

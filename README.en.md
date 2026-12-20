@@ -2,67 +2,91 @@
 
 [Русский](README.md) | [English](README.en.md)
 
-A set of Linux (Wayland) scripts combining a floating Spotify lyrics overlay, a transparent Cava audio visualizer, cover-matched wallpaper switching, and live Doki theme synchronization for VSCodium / VS Code.
+A Wayland music overlay for Linux: floating Spotify lyrics, a Cava equalizer, cover-matched wallpaper switching, and optional live Doki theme sync for VSCodium / VS Code.
 
-Written primarily for personal use (Bazzite, KDE Plasma 6 Wayland, PipeWire, desktop Spotify).
+Built for my own setup (Bazzite, KDE Plasma 6 Wayland, PipeWire). Works without Spotify login.
 
 https://github.com/user-attachments/assets/28458067-6051-4c92-8ab0-3729f649dae0
 
 ## Features
 
-- **Lyrics overlay (`cava-overlay`)**: a compact top pill that expands on left-click into a scrollable lyrics card with click-to-seek lines, playback controls (`Previous`, `Play/Pause`, `Next`), pause-hold behavior, and a draggable 3-tab inline settings menu (`Lyrics`, `Wallpapers`, `VSCodium / VS Code`) with a live `RU / EN` language switch. A separate visual Layout Editor (right-click → `Layout`) lets you move, resize, and configure the pill and equalizer independently across monitors, with a live-preview style gallery (`glass`, `neon`, `minimal`, `oled`, `aurora`, `outline`, and `custom`) and saved presets. Modules live in `cava_overlay/`.
-- **Lyrics sources**: queries word-level sources in parallel (`SpicyLyrics` with an optional API key, `BetterLyrics` TTML, `LyricsPlus`), Spotify's internal `color-lyrics` web endpoint (not a public developer API, requires `sp_dc`), and `LRCLIB` fallback (Enhanced LRC and duration scaling for `slowed` / `sped up` / `nightcore` tracks). When `sp_dc` is configured, third-party timings are aligned to Spotify's master timestamps. Includes automatic vocal-band offset estimation via CAVA (`-300 ms to +80 ms`, line-synced third-party sources only — disabled for word-synced and `spotify-line`) and smoothing for clipped final words.
-- **Cava visualizer**: transparent equalizer attachable to any screen edge (`bottom`, `top`, `left`, `right`) with 10 styles (`bars`, `wave`, `capsules`, `dots`, `mirror`, `line`, `led`, `ribbon`, `peaks`, `blocks`), smooth fade-in/out, and multi-monitor support. Captures only Spotify audio through a dedicated PipeWire null-sink (`cava_spotify_tap`).
-- **Wallpapers (`cava-wallpapers`)**: indexes a local wallpaper directory and picks images matching the current album cover's palette and brightness.
-- **VSCodium / VS Code themes (`cava-ide-setup` + `doki-live.js`)**: auto-detects VSCodium or VS Code, picks a matching dark theme from `unthrottled.doki-theme`, and smoothly updates the wallpaper, character sticker, and in-editor equalizer over a local WebSocket (`127.0.0.1:47891`) without restarting the editor.
+- Line- and word-synced lyrics (Spotify, BetterLyrics, LyricsPlus, LRCLIB, optional SpicyLyrics)
+- 10 equalizer styles attachable to any screen edge (`bottom`, `top`, `left`, `right`)
+- Separate visual Layout Editor (right-click → `Layout`) and saved presets
+- Multi-monitor support
+- Cover-matched wallpaper switching
+- Live `RU / EN` language switch
+- Optional VS Code / VSCodium theme sync (installed only with `--with-ide`)
 
 ## Dependencies
 
-Requires: `python3`, `cava`, `pactl`, `pw-link`, `PyGObject` (`Gtk 3.0`, `Pango`, `cairo`), and `gtk-layer-shell`.
-
-### Fedora (standard)
+`python3`, `cava`, `pactl`, `pw-link`, `PyGObject` (`Gtk 3.0`, `Pango`, `cairo`), `gtk-layer-shell`.
 
 ```bash
-sudo dnf install cava python3-gobject gtk-layer-shell pulseaudio-utils pipewire-utils
-```
+# Fedora
+sudo dnf install cava python3-gobject python3-cairo gtk-layer-shell pulseaudio-utils pipewire-utils
 
-### Bazzite (atomic Fedora image)
-
-On Bazzite the root filesystem is read-only, so packages required by the host `python3` need to be layered via `rpm-ostree` followed by a reboot:
-
-```bash
-rpm-ostree install cava python3-gobject gtk-layer-shell pulseaudio-utils pipewire-utils
+# Bazzite (rpm-ostree + reboot)
+rpm-ostree install cava python3-gobject python3-cairo gtk-layer-shell pulseaudio-utils pipewire-utils
 systemctl reboot
 ```
 
-*(An Arch Linux command is also listed in `install.sh`, though development and testing were done on Bazzite + KDE Plasma 6 Wayland.)*
+*(Arch and Ubuntu/Debian commands are listed in `install.sh`.)*
 
-## Installation
+## Install
 
 ```bash
 git clone https://github.com/prelKa/Kava-overlay.git
 cd Kava-overlay
-chmod +x install.sh
+chmod +x install.sh uninstall.sh
 ./install.sh
 ```
 
-The installer copies executables to `~/.local/bin/`, the `cava_overlay/` package to `~/.local/share/cava-overlay/`, places `cava.conf` and `doki-live.js` in `~/.config/cava-overlay/`, enables and starts the `cava-overlay.service` user unit, indexes local wallpapers, and attempts to patch VSCodium / VS Code.
-
-If VSCodium or VS Code is installed system-wide (e.g. `/usr/share/code` or `/usr/share/vscodium`), run the IDE patcher with root permissions:
+The installer does not touch VS Code / VSCodium by default. To enable IDE theme sync:
 
 ```bash
+./install.sh --with-ide
+# for system-wide IDE installs:
 sudo ~/.local/bin/cava-ide-setup
 ```
 
-Restart VSCodium / VS Code after patching.
+Restart your editor after patching. After IDE updates, re-run the patch.
 
-## Spotify `sp_dc` authentication (optional)
+## Uninstall
 
-Without `sp_dc`, the overlay uses `BetterLyrics`, `LyricsPlus`, and `LRCLIB`. If you want line-synced lyrics from Spotify's internal `color-lyrics` web endpoint (not a public developer API) and automatic alignment of third-party timings to Spotify's master, you can provide your browser's `sp_dc` cookie:
+```bash
+./uninstall.sh
+```
 
-1. Open `https://open.spotify.com` and log in.
-2. Open DevTools (`F12`) -> `Application -> Cookies -> https://open.spotify.com` (in Firefox: `Storage -> Cookies`) and copy the `sp_dc` value.
-3. Save it to `~/.config/cava-overlay/secrets.json` readable only by your user:
+Stops the service, removes installed files, and restores `workbench.html` from `.bak` if patched. If you patched the IDE with `sudo`, run `sudo ~/.local/bin/cava-ide-setup --restore` first. Pass `--purge` to also remove `~/.config/cava-overlay`.
+
+## Usage
+
+- Left-click pill — expand / collapse lyrics card; click a line to seek
+- Right-click pill (or gear icon) — settings and `RU / EN` toggle
+- `Layout` button — visual editor (right-click the pill or equalizer for its own settings, `Esc` to exit)
+- `Ctrl` + scroll wheel on pill — nudge current track sync offset (`±50 ms`)
+
+Wallpapers:
+
+```bash
+cava-wallpapers add ~/Downloads/wallpapers/
+cava-wallpapers index
+cava-wallpapers list
+```
+
+## Limitations
+
+- Requires Wayland with `wlr-layer-shell` (tested on KDE Plasma 6). Overlay positioning does not work on GNOME, X11, or Windows.
+- Auto-sync runs on line-synced third-party sources only (`-300 ms to +80 ms`, after pauses `>= 4 s`); disabled for word-synced sources and `spotify-line`.
+- After restarting `plasmashell`, the top panel may cover the overlay — run `systemctl --user restart cava-overlay.service`.
+
+## Optional: Spotify `sp_dc` cookie
+
+Not required — BetterLyrics, LyricsPlus, and LRCLIB work out of the box. If you want Spotify's line-synced `color-lyrics` endpoint (internal web API, not public) and timing alignment against it:
+
+1. Open `https://open.spotify.com`, open DevTools (`F12`) → `Application → Cookies` (Firefox: `Storage → Cookies`), and copy `sp_dc`.
+2. Save it to `~/.config/cava-overlay/secrets.json`:
 
 ```bash
 mkdir -p ~/.config/cava-overlay
@@ -72,33 +96,7 @@ cat > ~/.config/cava-overlay/secrets.json << 'EOF'
 }
 EOF
 chmod 600 ~/.config/cava-overlay/secrets.json
-```
-
-4. Restart the service:
-
-```bash
 systemctl --user restart cava-overlay.service
 ```
 
-**Security notice:** `sp_dc` is an active session cookie for your Spotify account. Do not publish `secrets.json`, commit it to Git, or share it with anyone (it is already listed in `.gitignore`).
-
-## Usage & wallpapers
-
-- Left-click the pill — expand or collapse the lyrics card.
-- Right-click the pill (or the gear icon) — open inline settings; the Layout button opens the visual Layout Editor (right-click the pill or equalizer for per-element settings, `Esc` to exit).
-- `Ctrl` + scroll wheel on the pill — nudge the current track's sync offset by `±50 ms` (saved in `~/.config/cava-overlay/sync_offsets.json`).
-- Manage local wallpapers:
-
-```bash
-cava-wallpapers add ~/Downloads/wallpapers/
-cava-wallpapers index
-cava-wallpapers list
-```
-
-## Known limitations
-
-- **Wayland + `wlr-layer-shell` only**: tested on KDE Plasma 6 (Wayland). Wallpaper switching supports `plasma-apply-wallpaperimage` (KDE) and `swww`; `gsettings` (GNOME) only covers wallpaper switching, as GNOME does not implement `wlr-layer-shell` for overlay positioning. Does not work on X11 or Windows.
-- **IDE patch**: `cava-ide-setup` modifies `workbench.html` and checksums in `product.json` (keeping `.bak` and `.copy` backups). After updating VSCodium / VS Code, the patch needs to be re-applied.
-- **Line-synced Spotify lyrics**: the internal `color-lyrics` endpoint provides line-level timings (`LINE_SYNCED`) only; `sp_dc` expires periodically and depends on current web-player TOTP parameters.
-- **Auto-sync estimation**: runs on line-synced third-party sources only and relies on 3 clear vocal onsets after pauses (`>= 4 s`); tracks without pauses or with unusual timing can be adjusted per-track with `Ctrl` + scroll wheel on the pill or globally in settings.
-- **KDE `plasmashell` restart**: restarting `plasmashell` can place the top panel above the overlay layer; run `systemctl --user restart cava-overlay.service` to restore it.
+`sp_dc` is an active session cookie. Never commit or share `secrets.json` (already in `.gitignore`). It expires periodically and needs to be refreshed.

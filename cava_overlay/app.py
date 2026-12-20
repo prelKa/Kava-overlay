@@ -901,6 +901,25 @@ class CavaOverlay(Gtk.Window):
         self._last_lyric_snap = snap
         return snap
 
+    def _step_eq_smooth(self, active: bool) -> tuple[bool, bool]:
+        eq_dec = max(0.06, min(0.75, float(APP_SETTINGS.get("eq_smooth", 0.22))))
+        eq_att = min(0.85, eq_dec * 2.4)
+        vals = self.audio.values
+        any_nonzero = False
+        changed = False
+        for i in range(BARS):
+            target = vals[i] if active else 0.0
+            cur = self.smooth[i]
+            nxt = cur + (target - cur) * (eq_att if target > cur else eq_dec)
+            if nxt < 0.003:
+                nxt = 0.0
+            else:
+                any_nonzero = True
+            if abs(nxt - cur) > 0.0015:
+                changed = True
+            self.smooth[i] = nxt
+        return any_nonzero, changed
+
     def on_tick(self) -> bool:
         now = time.monotonic()
         self._sync_settings(now)
@@ -931,14 +950,7 @@ class CavaOverlay(Gtk.Window):
         if self._layout_editor is not None:
             if self.spotify.playing and self.audio.read_latest():
                 self._update_auto_sync(self.spotify.current_position(now))
-            eq_dec = max(0.06, min(0.75, float(APP_SETTINGS.get("eq_smooth", 0.22))))
-            eq_att = min(0.85, eq_dec * 2.4)
-            vals = self.audio.values
-            for i in range(BARS):
-                target = vals[i] if self.spotify.playing else 0.0
-                cur = self.smooth[i]
-                nxt = cur + (target - cur) * (eq_att if target > cur else eq_dec)
-                self.smooth[i] = 0.0 if nxt < 0.003 else nxt
+            self._step_eq_smooth(self.spotify.playing)
             ed = self._layout_editor
             animating = ed.step_animation(now)
             if self._layout_editor is None:
@@ -1022,21 +1034,9 @@ class CavaOverlay(Gtk.Window):
         else:
             self.eq_vis_sec = tgt_s
 
-        eq_dec = max(0.06, min(0.75, float(APP_SETTINGS.get("eq_smooth", 0.22))))
-        eq_att = min(0.85, eq_dec * 2.4)
-        vals = self.audio.values
-        any_nonzero = False
-        for i in range(BARS):
-            target = vals[i] if is_playing else 0.0
-            cur = self.smooth[i]
-            nxt = cur + (target - cur) * (eq_att if target > cur else eq_dec)
-            if nxt < 0.003:
-                nxt = 0.0
-            else:
-                any_nonzero = True
-            if abs(nxt - cur) > 0.0015:
-                eq_changed = True
-            self.smooth[i] = nxt
+        any_nonzero, smooth_changed = self._step_eq_smooth(is_playing)
+        if smooth_changed:
+            eq_changed = True
 
         peak_val = max(self.smooth) if any_nonzero else 0.0
         eq_cfg_h = max(60.0, float(APP_SETTINGS.get("eq_height", EQ_HEIGHT)))

@@ -7,6 +7,22 @@ SHARE_DIR="$HOME/.local/share/cava-overlay"
 CFG_DIR="$HOME/.config/cava-overlay"
 SYS_DIR="$HOME/.config/systemd/user"
 
+WITH_IDE=0
+for arg in "$@"; do
+    case "$arg" in
+        --with-ide) WITH_IDE=1 ;;
+        -h|--help)
+            echo "Usage: ./install.sh [--with-ide]"
+            echo "  --with-ide   also patch VSCodium / VS Code for live theme sync"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $arg" >&2
+            exit 1
+            ;;
+    esac
+done
+
 missing=()
 for cmd in python3 cava pactl pw-link; do
     command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
@@ -48,7 +64,9 @@ systemctl --user enable cava-overlay.service
 systemctl --user restart cava-overlay.service
 
 "$BIN_DIR/cava-wallpapers" index || true
-if [ -x "$BIN_DIR/cava-ide-setup" ]; then
+if [ "$WITH_IDE" -eq 1 ] && [ -x "$BIN_DIR/cava-ide-setup" ]; then
     "$BIN_DIR/cava-ide-setup" || echo "Подсказка: если VSCodium/VS Code установлен системно, запусти: sudo $BIN_DIR/cava-ide-setup"
+else
+    echo "IDE не изменялась. Для синхронизации тем VS Code / VSCodium запусти: ./install.sh --with-ide (или $BIN_DIR/cava-ide-setup)"
 fi
 echo "Готово. ЛКМ — раскрыть текст, ПКМ — настройки, Ctrl+колёсико — сдвиг синхронизации (±50 мс)."

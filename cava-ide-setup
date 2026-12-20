@@ -59,6 +59,7 @@ def main():
     ap = argparse.ArgumentParser(description="Install cava-overlay Doki live theme bridge for VSCodium / VS Code")
     ap.add_argument("--ide", choices=["codium", "code"], help="Force specific IDE (auto-detected if omitted)")
     ap.add_argument("--check", action="store_true", help="Only detect IDE and check status without modifying files")
+    ap.add_argument("--restore", action="store_true", help="Remove doki-live.js hook and restore workbench.html backup")
     ap.add_argument("--skip-ext", action="store_true", help="Skip installing unthrottled.doki-theme extension")
     args = ap.parse_args()
 
@@ -85,6 +86,36 @@ def main():
     if not os.access(wb_dir, os.W_OK):
         print(f"Нет прав на запись в {wb_dir}. Запусти с sudo: sudo {sys.argv[0]}", file=sys.stderr)
         sys.exit(1)
+
+    if args.restore:
+        bak_html = wb_html + ".bak"
+        html = None
+        if os.path.exists(bak_html):
+            shutil.copy2(bak_html, wb_html)
+            os.remove(bak_html)
+            html = open(wb_html, "r", encoding="utf-8").read()
+            print(f"Восстановлен {wb_html} из резервной копии")
+        elif os.path.exists(wb_html):
+            cur_html = open(wb_html, "r", encoding="utf-8").read()
+            if SCRIPT_TAG in cur_html:
+                html = cur_html.replace(f"\t{SCRIPT_TAG}\n", "").replace(f"{SCRIPT_TAG}\n", "").replace(SCRIPT_TAG, "")
+                open(wb_html, "w", encoding="utf-8").write(html)
+                print(f"Удалён {SCRIPT_TAG} из {wb_html}")
+        if os.path.exists(live_js_dst):
+            os.remove(live_js_dst)
+            print(f"Удалён {live_js_dst}")
+        if html is not None and os.path.exists(prod_path):
+            pd = json.load(open(prod_path, "r", encoding="utf-8"))
+            cs = pd.get("checksums")
+            key = "vs/code/electron-browser/workbench/workbench.html"
+            if isinstance(cs, dict) and key in cs:
+                cs[key] = base64.b64encode(hashlib.sha256(html.encode("utf-8")).digest()).decode("ascii").rstrip("=")
+                tmp = prod_path + ".tmp"
+                json.dump(pd, open(tmp, "w", encoding="utf-8"), indent=2)
+                os.replace(tmp, prod_path)
+                print("Обновлена контрольная сумма workbench.html в product.json")
+        print(f"Откат для {target['label']} завершён. Перезапусти редактор.")
+        return
 
     if not args.skip_ext and bin_path:
         print(f"Устанавливаю расширение unthrottled.doki-theme в {target['label']}...")

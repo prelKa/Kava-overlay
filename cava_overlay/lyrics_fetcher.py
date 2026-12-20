@@ -37,7 +37,17 @@ _BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-_INST_TITLE_RE = re.compile(r"\b(inst\.?|inst\s+ver\.?|instrumental|karaoke|minus|off\s+vocal)\b", re.I)
+_INST_TAG_RE = re.compile(
+    r"(?:[\(\[]\s*(?:inst\.?\s+ver\.?|inst\.?|instrumental(?:\s+(?:version|ver\.?|mix|edit))?|karaoke(?:\s+(?:version|ver\.?))?|minus(?:\s+one)?|off\s+vocal)\s*[\)\]]"
+    r"|\s[-–—]\s*(?:inst\.?\s+ver\.?|inst\.?|instrumental|karaoke|off\s+vocal)(?:\s+(?:version|ver\.?|mix|edit))?\s*$"
+    r"|^\s*(?:instrumental|karaoke|off\s+vocal|inst\.?)\s*$)",
+    re.I,
+)
+_FETCH_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix="lyrics")
+
+
+def is_instrumental_title(title: str) -> bool:
+    return bool(_INST_TAG_RE.search(title or ""))
 
 _SP_TOKEN_CACHE: dict[str, object] = {"token": "", "exp": 0.0, "sp_dc": ""}
 _SP_TOTP_CACHE: dict[str, object] = {"ver": None, "secret": None, "fetched_at": 0.0}
@@ -538,7 +548,7 @@ def fetch_synced_lyrics(
     track_id: str = "",
 ) -> LyricsResult:
     t0 = time.monotonic()
-    if _INST_TITLE_RE.search(title or ""):
+    if is_instrumental_title(title):
         return LyricsResult(lines=[], is_synced=True, is_word_synced=False, source="instrumental")
 
     use_word_sources = bool(APP_SETTINGS.get("use_lyricsplus", True))
@@ -551,41 +561,45 @@ def fetch_synced_lyrics(
     lrc_res = None
     lrc_plain = None
 
-    pool = ThreadPoolExecutor(max_workers=5, thread_name_prefix="lyrics")
-    try:
-        futs = {
-            name: fut
-            for name, fut in (
-                ("spotify", pool.submit(fetch_spotify_official_lyrics, track_id)),
-                ("spicy", pool.submit(fetch_spicy_lyrics, track_id) if _get_spicy_api_key() else None),
-                ("betterlyrics", pool.submit(fetch_betterlyrics, artist, title, album, duration_s) if use_word_sources else None),
-                ("lyricsplus", pool.submit(fetch_lyricsplus, artist, title, album, duration_s) if use_word_sources else None),
-                ("lrclib", pool.submit(fetch_lrclib, artist, title, album, duration_s) if use_lrclib else None),
-            )
-            if fut is not None
-        }
-        done, _pending = wait(list(futs.values()), timeout=6.0)
-        for name, fut in futs.items():
-            if fut not in done:
-                log.info("Lyrics source %s timed out for %s — %s", name, artist, title)
-                continue
-            try:
-                val = fut.result()
-            except Exception as exc:
-                log.debug("Lyrics source %s error: %s", name, exc)
-                continue
-            if name == "spotify":
-                sp_official = val
-            elif name == "spicy":
-                spicy_res = val
-            elif name == "betterlyrics":
-                bl_res = val
-            elif name == "lyricsplus":
-                lp_res = val
-            elif name == "lrclib" and val is not None:
-                lrc_res, lrc_plain = val
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+    futs = {
+        name: fut
+        for name, fut in (
+            ("spotify", _FETCH_POOL.submit(fetch_spotify_official_lyrics, track_id)),
+            ("spicy", _FETCH_POOL.submit(fetch_spicy_lyrics, track_id) if (use_word_sources and _get_spicy_api_key()) else None),
+            ("betterlyrics", _FETCH_POOL.submit(fetch_betterlyrics, artist, title, album, duration_s) if use_word_sources else None),
+            ("lyricsplus", _FETCH_POOL.submit(fetch_lyricsplus, artist, title, album, duration_s) if use_word_sources else None),
+            ("lrclib", _FETCH_POOL.submit(fetch_lrclib, artist, title, album, duration_s) if use_lrclib else None),
+        )
+        if fut is not None
+    }
+    done, _pending = wait(list(futs.values()), timeout=6.0)
+    for name, fut in futs.items():
+        if fut not in done:
+            log.info("Lyrics source %s timed out for %s — %s", name, artist, title)
+            continue
+        try:
+            val = fut.result()
+        except Exception as exc:
+            log.debug("Lyrics source %s error: %s", name, exc)
+            continue
+        if name == "spotify":
+            sp_official = val
+        elif name == "spicy":
+            spicy_res = val
+        elif name == "betterlyrics":
+            bl_res = val
+        elif name == "lyricsplus":
+            lp_res = val
+        elif name == "lrclib" and val is not None:
+            lrc_res, lrc_plain = val
+
+    if not use_word_sources and lrc_res and lrc_res.is_word_synced:
+        lrc_res = LyricsResult(
+            lines=lrc_res.lines,
+            is_synced=lrc_res.is_synced,
+            is_word_synced=False,
+            source="lrclib-line",
+        )
 
     sp_lines: list[LyricLine] | None = None
     sp_plain: str | None = None
