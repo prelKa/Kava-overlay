@@ -6,8 +6,7 @@ A set of Linux (Wayland) scripts combining a floating Spotify lyrics overlay, a 
 
 Written primarily for personal use (Bazzite, KDE Plasma 6 Wayland, PipeWire, desktop Spotify).
 
-<!-- Demo: add a video or GIF link here -->
-<!-- ![demo](demo.mp4) -->
+https://github.com/user-attachments/assets/28458067-6051-4c92-8ab0-3729f649dae0
 
 ## Features
 

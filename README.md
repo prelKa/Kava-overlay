@@ -6,8 +6,7 @@
 
 Проект писался под собственную систему (Bazzite, KDE Plasma 6 Wayland, PipeWire, десктопный Spotify).
 
-<!-- Демо: вставьте сюда ссылку на видео или GIF -->
-<!-- ![demo](demo.mp4) -->
+https://github.com/user-attachments/assets/28458067-6051-4c92-8ab0-3729f649dae0
 
 ## Что умеет
 
