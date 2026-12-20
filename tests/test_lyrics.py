@@ -303,6 +303,35 @@ class TestLyricsParsing(unittest.TestCase):
         finally:
             APP_SETTINGS["use_lyricsplus"] = old_val
 
+    def test_lrclib_rejects_plain_when_matching_instrumental_exists(self) -> None:
+        from cava_overlay.lyrics_fetcher import fetch_lrclib
+
+        exact_fake = {
+            "artistName": "Medasin",
+            "trackName": "magic",
+            "duration": 357.0,
+            "instrumental": False,
+            "syncedLyrics": None,
+            "plainLyrics": "Fake basque spam lyrics",
+        }
+        search_res = [
+            exact_fake,
+            {
+                "artistName": "Medasin - Topic",
+                "trackName": "magic",
+                "duration": 357.0,
+                "instrumental": True,
+                "syncedLyrics": None,
+                "plainLyrics": "",
+            },
+        ]
+        with patch("cava_overlay.lyrics_fetcher._http_get_json", side_effect=[exact_fake, search_res]):
+            res, plain = fetch_lrclib("Medasin", "magic", "", 357.0)
+        self.assertIsNone(plain)
+        self.assertIsNotNone(res)
+        self.assertEqual(res.source, "instrumental")
+        self.assertEqual(res.lines, [])
+
 
 if __name__ == "__main__":
     unittest.main()

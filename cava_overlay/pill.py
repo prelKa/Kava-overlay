@@ -1235,7 +1235,7 @@ class LyricsBar(Gtk.Window):
         has_wave = APP_SETTINGS.get("show_mini_wave", True) and (not self.is_instrumental) and bool(self.cur_line) and exp <= 0.05
         wave_pad = 14.0 if has_wave else 0.0
         cx = w * 0.5 + wave_pad * 0.5
-        cy = pill_y + 18.0 + 92.0 * exp
+        cy = pill_y + 18.0 + 8.0 * self.bg_anim * (1.0 - exp) + 92.0 * exp
         cur_max_tw = max(120.0, target_pw - (56.0 if has_wave else 48.0))
         text_vis = 1.0 - self.embers_anim
 
@@ -1328,7 +1328,7 @@ class LyricsBar(Gtk.Window):
                         self.bg_font_desc, scale=0.95, allow_lift=False, line_only=use_line_only, dark_text=use_dark_ink,
                     )
             else:
-                base_cy = cy - 6.0 * self.bg_anim
+                base_cy = cy - 8.5 * self.bg_anim
                 line_y = base_cy + self._scroll_y
                 self.renderer.draw_karaoke_line(
                     cr, self.cur_line, cx, line_y, cur_max_tw, lp * text_vis * alpha,
@@ -1337,7 +1337,7 @@ class LyricsBar(Gtk.Window):
                 )
                 if self.cur_bg and self.bg_anim > 0.02:
                     self.renderer.draw_karaoke_line(
-                        cr, self.cur_bg, cx, line_y + 15.0, cur_max_tw, 0.74 * lp * self.bg_anim * text_vis * alpha,
+                        cr, self.cur_bg, cx, line_y + 17.0, cur_max_tw, 0.74 * lp * self.bg_anim * text_vis * alpha,
                         self.now_pos, self.cur_bg_words, self.display_bg_progress, self.accent_rgb,
                         self.bg_font_desc, scale=0.95, allow_lift=False, line_only=use_line_only, dark_text=use_dark_ink,
                     )

@@ -20,6 +20,7 @@ from .lyrics_parser import (
     VARIANT_TAG_RE,
     align_lines_to_reference,
     anchor_spans_to_text,
+    artist_matches,
     finalize_line_durations,
     lines_text_match,
     parse_lrc,
@@ -29,6 +30,7 @@ from .lyrics_parser import (
     plain_to_lines,
     scale_lines,
     split_bg_vocal,
+    text_matches,
     timing_matches_reference,
 )
 
@@ -534,6 +536,16 @@ def fetch_lrclib(artist: str, title: str, album: str, duration_s: float) -> tupl
                                     break
                 if plain and not plain_fb:
                     plain_fb = plain
+                if line_fb is None and plain_fb and any(
+                    item.get("instrumental") is True
+                    and not item.get("syncedLyrics")
+                    and artist_matches(artist, item.get("artistName") or "")
+                    and text_matches(clean_title, CLEAN_TITLE_RE.sub("", item.get("trackName") or "").strip(), min_sub=4)
+                    and (not duration_s or abs(float(item.get("duration") or 0) - duration_s) <= 8)
+                    for item in results
+                ):
+                    log.info("Rejected unsynced LRCLIB lyrics for %s — %s: matching instrumental entry exists", artist, title)
+                    return LyricsResult(lines=[], is_synced=True, is_word_synced=False, source="instrumental"), None
         except Exception as exc:
             log.debug("LRCLIB search failed for %s - %s: %s", artist, clean_title, exc)
 

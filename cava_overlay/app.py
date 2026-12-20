@@ -1069,8 +1069,20 @@ class CavaOverlay(Gtk.Window):
         peak_val = max(self.smooth) if any_nonzero else 0.0
         eq_cfg_h = max(60.0, float(APP_SETTINGS.get("eq_height", EQ_HEIGHT)))
         sec_cfg_h = max(60.0, float(APP_SETTINGS.get("sec_eq_height", eq_cfg_h)))
-        active_eq_h = int(peak_val * eq_cfg_h) + 24 if any_nonzero else 16
-        sec_active_h = int(peak_val * sec_cfg_h) + 24 if any_nonzero else 16
+        main_style = str(APP_SETTINGS.get("eq_style", "bars"))
+        sec_style = str(APP_SETTINGS.get("sec_eq_style") or main_style)
+
+        def _dirty_span(style_name: str, cfg_h: float) -> int:
+            if not any_nonzero:
+                return 16
+            if style_name == "mirror":
+                return int(cfg_h * (0.32 + peak_val * 0.68)) + 28
+            if style_name == "ribbon":
+                return int(peak_val * cfg_h) + 42
+            return int(peak_val * cfg_h) + 28
+
+        active_eq_h = _dirty_span(main_style, eq_cfg_h)
+        sec_active_h = _dirty_span(sec_style, sec_cfg_h)
         dirty_h = max(active_eq_h, self._prev_dirty_eq_h)
         self._prev_dirty_eq_h = active_eq_h
         self._sec_dirty_h = max(self._sec_dirty_h, sec_active_h)
@@ -1150,6 +1162,42 @@ class CavaOverlay(Gtk.Window):
             c0[2] + (c1[2] - c0[2]) * f,
         )
 
+    def _draw_main_eq_on_canvas(self, cr, width: int, height: int) -> None:
+        if not APP_SETTINGS.get("show_bottom_cava", True) or self.eq_vis_main <= 0.01 or self._layout_editor is not None:
+            return
+        edge = str(APP_SETTINGS.get("eq_edge", "bottom"))
+        if edge not in ("bottom", "top", "left", "right"):
+            edge = "bottom"
+        eq_h = max(60, min(520, int(APP_SETTINGS.get("eq_height", EQ_HEIGHT))))
+        w_pct = max(0.20, min(1.0, float(APP_SETTINGS.get("eq_width_pct", 1.0))))
+        pos_f = max(0.0, min(1.0, float(APP_SETTINGS.get("eq_x", 0.5))))
+        if edge in ("left", "right"):
+            rw = eq_h
+            rh = max(160, int(round(height * w_pct)))
+            edge_m = max(0, min(max(0, width - rw), int(APP_SETTINGS.get("eq_margin", 0))))
+            rx = edge_m if edge == "left" else (width - rw - edge_m)
+            ry = int(round(max(0.0, min(height - rh, pos_f * height - rh * 0.5))))
+        else:
+            rw = max(160, int(round(width * w_pct)))
+            rh = eq_h
+            edge_m = max(0, min(max(0, height - rh), int(APP_SETTINGS.get("eq_margin", 0))))
+            rx = int(round(max(0.0, min(width - rw, pos_f * width - rw * 0.5))))
+            ry = edge_m if edge == "top" else (height - rh - edge_m)
+        cr.save()
+        cr.translate(rx, ry)
+        draw_equalizer_bars(
+            cr,
+            rw,
+            rh,
+            self.smooth,
+            self.color_at,
+            from_top=(edge == "top"),
+            vis=self.eq_vis_main,
+            edge=edge,
+            eq_height_override=float(eq_h),
+        )
+        cr.restore()
+
     def on_draw(self, widget, cr) -> bool:
         cr.save()
         cr.set_operator(cairo.OPERATOR_CLEAR)
@@ -1174,6 +1222,7 @@ class CavaOverlay(Gtk.Window):
                 self.trans_angle,
                 self.cur_stops[0],
             )
+            self._draw_main_eq_on_canvas(cr, width, height)
         return False
 
 
