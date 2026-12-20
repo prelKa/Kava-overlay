@@ -7,7 +7,7 @@ import time
 import cairo
 from gi.repository import Gdk, GLib, Gtk, GtkLayerShell, Pango
 
-from .config import APP_SETTINGS, DEFAULT_SETTINGS, DEFAULT_STOPS, WALLPAPER_DIR, ease_in_out_cubic, save_settings
+from .config import APP_SETTINGS, DEFAULT_SETTINGS, DEFAULT_STOPS, WALLPAPER_DIR, active_pill_geom, custom_pill_colors, ease_in_out_cubic, save_settings
 from .lyrics_models import WordSpan
 from .karaoke import KaraokeRenderer
 from .settings_ui import SettingsPanel
@@ -82,6 +82,8 @@ class LyricsBar(Gtk.Window):
         self._dirty = False
 
         self.is_instrumental = False
+        self.lyrics_loading = False
+        self.lyrics_missing = False
         self.cur_pill_w = 140.0
         self.target_pill_w = 140.0
         self.cur_pill_rect = (0.0, 0.0, 0.0, 0.0)
@@ -107,6 +109,11 @@ class LyricsBar(Gtk.Window):
         GtkLayerShell.init_for_window(self)
         if monitor is not None:
             GtkLayerShell.set_monitor(self, monitor)
+            g = monitor.get_geometry()
+            self.mon_w = g.width
+            self.mon_h = g.height
+        else:
+            self.mon_h = 1080
         GtkLayerShell.set_layer(
             self,
             GtkLayerShell.Layer.TOP if APP_SETTINGS.get("lyrics_on_top", False) else GtkLayerShell.Layer.BOTTOM,
@@ -114,10 +121,19 @@ class LyricsBar(Gtk.Window):
         GtkLayerShell.set_namespace(self, "cava-lyrics")
         GtkLayerShell.set_exclusive_zone(self, -1)
         GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.NONE)
-        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.TOP, True)
-        GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, 48)
-
         self._win_h = self.COMPACT_H
+        self._last_pill_scale = 1.0
+        self._bottom_anchor = False
+        self._last_layout_key = None
+        self._pointer_over = False
+        self._last_interact_t = time.monotonic()
+        self._jelly_dragging = False
+        self._jelly_start = (0.0, 0.0)
+        self._jelly_x = 0.0
+        self._jelly_y = 0.0
+        self._jelly_vx = 0.0
+        self._jelly_vy = 0.0
+        self.apply_layout()
         self.set_size_request(self.WIDTH, self._win_h)
         self.resize(self.WIDTH, self._win_h)
         self.font_desc = Pango.FontDescription("Adwaita Sans SemiBold 11.5")
@@ -130,16 +146,86 @@ class LyricsBar(Gtk.Window):
             Gdk.EventMask.BUTTON_PRESS_MASK
             | Gdk.EventMask.BUTTON_RELEASE_MASK
             | Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.ENTER_NOTIFY_MASK
+            | Gdk.EventMask.LEAVE_NOTIFY_MASK
             | Gdk.EventMask.SCROLL_MASK
         )
         self.connect("button-press-event", self.on_click)
         self.connect("button-release-event", self.on_release)
         self.connect("motion-notify-event", self.on_motion)
+        self.connect("enter-notify-event", self._on_enter)
+        self.connect("leave-notify-event", self._on_leave)
         self.connect("scroll-event", self.on_scroll)
         self.connect("draw", self.on_draw)
         self.connect("realize", self._force_update_input_region)
         self.connect("map-event", self._force_update_input_region)
         self.connect("size-allocate", self._force_update_input_region)
+
+    def apply_layout(self) -> None:
+        px = APP_SETTINGS.get("pill_x")
+        py = APP_SETTINGS.get("pill_y")
+        _op, _rad, sc_p, _mw = active_pill_geom()
+        sc_p = max(0.70, min(1.55, sc_p))
+        y_off = float(APP_SETTINGS.get("pill_y_offset", 6))
+        bottom = py is not None and float(py) >= self.mon_h * 0.5
+        layout_key = (px, py, round(sc_p, 3), int(y_off), bottom)
+        if layout_key == self._last_layout_key:
+            self.mark_dirty()
+            return
+        self._last_layout_key = layout_key
+        self._bottom_anchor = bottom
+
+        if px is None and py is None:
+            GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.TOP, True)
+            GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.BOTTOM, False)
+            GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.LEFT, False)
+            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, 48)
+            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.BOTTOM, 0)
+            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.LEFT, 0)
+        elif bottom:
+            cx = float(px) if px is not None else (self.mon_w * 0.5)
+            margin_left = int(round(cx - self.WIDTH * 0.5))
+            bottom_screen = float(py) + 42.0 * sc_p
+            margin_bottom = int(round(max(0.0, min(self.mon_h - 60.0, self.mon_h - bottom_screen - 12.0))))
+            GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.TOP, False)
+            GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.BOTTOM, True)
+            GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.LEFT, True)
+            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.LEFT, margin_left)
+            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, 0)
+            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.BOTTOM, margin_bottom)
+        else:
+            cx = float(px) if px is not None else (self.mon_w * 0.5)
+            top_y = float(py) if py is not None else 54.0
+            margin_left = int(round(cx - self.WIDTH * 0.5))
+            margin_top = int(round(max(-20.0, min(self.mon_h - 40.0, top_y - y_off))))
+            GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.TOP, True)
+            GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.BOTTOM, False)
+            GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.LEFT, True)
+            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.LEFT, margin_left)
+            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, margin_top)
+            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.BOTTOM, 0)
+        self._last_input_rect = (-1, -1, -1, -1)
+        self.mark_dirty()
+
+    def _on_enter(self, *_args) -> bool:
+        self._pointer_over = True
+        self._last_interact_t = time.monotonic()
+        return False
+
+    def _on_leave(self, _widget, event) -> bool:
+        if event.detail != Gdk.NotifyType.INFERIOR:
+            self._pointer_over = False
+            self._last_interact_t = time.monotonic()
+        return False
+
+    def _to_pill_coords(self, x: float, y: float) -> tuple[float, float]:
+        sc = self._last_pill_scale
+        if abs(sc - 1.0) <= 0.002:
+            return x, y
+        px, py, pw, ph = self.cur_pill_rect
+        pcx = px + pw * 0.5
+        piv_y = (py + ph) if self._bottom_anchor else py
+        return pcx + (x - pcx) / sc, piv_y + (y - piv_y) / sc
 
     def mark_dirty(self) -> None:
         self._dirty = True
@@ -154,6 +240,14 @@ class LyricsBar(Gtk.Window):
             rect = (0, 0, 0, 0)
         else:
             x, y, w, h = self.cur_pill_rect
+            sc = self._last_pill_scale
+            if abs(sc - 1.0) > 0.002:
+                cx = x + w * 0.5
+                bot = y + h
+                w, h = w * sc, h * sc
+                x = cx - w * 0.5
+                if self._bottom_anchor:
+                    y = bot - h
             rect = (int(x), int(y), int(w), int(h)) if (w > 0 and h > 0) else (0, 0, 0, 0)
         if rect == self._last_input_rect:
             return False
@@ -203,24 +297,8 @@ class LyricsBar(Gtk.Window):
         if kind == "tab" and chosen != self._settings_tab:
             self._settings_tab = chosen
             self.mark_dirty()
-        elif kind == "eq_style" and APP_SETTINGS.get("eq_style") != chosen:
-            APP_SETTINGS["eq_style"] = chosen
-            save_settings(APP_SETTINGS, immediate=True)
-            self.mark_dirty()
         elif kind == "wp_mode" and APP_SETTINGS.get("wp_trans_mode") != chosen:
             APP_SETTINGS["wp_trans_mode"] = chosen
-            save_settings(APP_SETTINGS, immediate=True)
-            self.mark_dirty()
-        elif kind == "pill_style" and APP_SETTINGS.get("pill_style") != chosen:
-            APP_SETTINGS["pill_style"] = chosen
-            presets = {
-                "glass": (0.78, 12, 1.0),
-                "neon": (0.82, 14, 1.5),
-                "minimal": (0.68, 10, 0.65),
-                "oled": (0.96, 12, 1.1),
-            }
-            if chosen in presets:
-                APP_SETTINGS["pill_opacity"], APP_SETTINGS["pill_radius"], APP_SETTINGS["glow_intensity"] = presets[chosen]
             save_settings(APP_SETTINGS, immediate=True)
             self.mark_dirty()
 
@@ -245,6 +323,10 @@ class LyricsBar(Gtk.Window):
             save_settings(APP_SETTINGS, immediate=True)
         self._drag_slider = None
         self._drag_kind = None
+        if self._jelly_dragging:
+            self._jelly_dragging = False
+            self.mark_dirty()
+            return True
         if self._hold_tid is not None:
             GLib.source_remove(self._hold_tid)
             self._hold_tid = None
@@ -261,17 +343,32 @@ class LyricsBar(Gtk.Window):
         return False
 
     def on_motion(self, _widget, event) -> bool:
+        self._pointer_over = True
+        self._last_interact_t = time.monotonic()
+        ex, ey = self._to_pill_coords(event.x, event.y)
+        if self._jelly_dragging:
+            dx = event.x - self._jelly_start[0]
+            dy = event.y - self._jelly_start[1]
+            px, py, pw, ph = self.cur_pill_rect
+            max_up = max(4.0, py - 8.0)
+            self._jelly_x = math.tanh(dx / 120.0) * 24.0
+            raw_jy = math.tanh(dy / 120.0) * 20.0
+            self._jelly_y = max(-max_up, min(20.0, raw_jy))
+            self._jelly_vx = 0.0
+            self._jelly_vy = 0.0
+            self.mark_dirty()
+            return True
         if self._drag_slider is not None:
-            self._apply_slider_x(self._drag_slider, event.x)
+            self._apply_slider_x(self._drag_slider, ex)
             return True
         if self._drag_kind is not None:
-            self._apply_drag_kind(self._drag_kind, event.x)
+            self._apply_drag_kind(self._drag_kind, ex)
             return True
         if self.settings_mode and self.settings_anim > 0.5:
             new_hover = None
             for kind, rect, payload in self._setting_hitboxes:
                 rx, ry, rw, rh = rect
-                if rx <= event.x <= rx + rw and ry <= event.y <= ry + rh:
+                if rx <= ex <= rx + rw and ry <= ey <= ry + rh:
                     new_hover = f"wp_{payload}" if (kind == "wp_nav" and isinstance(payload, str)) else (payload if payload is not None else kind)
                     break
             if new_hover != self._hover_key:
@@ -281,14 +378,14 @@ class LyricsBar(Gtk.Window):
             new_chover = None
             for c_act, rect in self._ctrl_hitboxes:
                 rx, ry, rw, rh = rect
-                if rx <= event.x <= rx + rw and ry <= event.y <= ry + rh:
+                if rx <= ex <= rx + rw and ry <= ey <= ry + rh:
                     new_chover = c_act
                     break
             new_lhover = None
             if new_chover is None:
                 for idx_s, rect, _lt in self._lyric_hitboxes:
                     rx, ry, rw, rh = rect
-                    if rx <= event.x <= rx + rw and ry <= event.y <= ry + rh:
+                    if rx <= ex <= rx + rw and ry <= ey <= ry + rh:
                         new_lhover = idx_s
                         break
             if new_chover != self._hover_ctrl or new_lhover != self._hover_lyric_idx:
@@ -322,8 +419,10 @@ class LyricsBar(Gtk.Window):
         return True
 
     def on_click(self, _widget, event) -> bool:
+        self._last_interact_t = time.monotonic()
         if self.bar_open <= 0.2:
             return False
+        ex, ey = self._to_pill_coords(event.x, event.y)
         if event.button == 3:
             self.settings_mode = not self.settings_mode
             if self.settings_mode:
@@ -333,34 +432,34 @@ class LyricsBar(Gtk.Window):
         if event.button == 1:
             if self._gear_rect is not None and self.expanded:
                 gx, gy, gw, gh = self._gear_rect
-                if gx <= event.x <= gx + gw and gy <= event.y <= gy + gh:
+                if gx <= ex <= gx + gw and gy <= ey <= gy + gh:
                     self.settings_mode = not self.settings_mode
                     self.mark_dirty()
                     return True
             if self.expanded and not self.settings_mode and self.settings_anim < 0.2 and self.parent_overlay is not None:
                 for c_act, rect in self._ctrl_hitboxes:
                     rx, ry, rw, rh = rect
-                    if rx <= event.x <= rx + rw and ry <= event.y <= ry + rh:
+                    if rx <= ex <= rx + rw and ry <= ey <= ry + rh:
                         self._ctrl_pulse[c_act] = 1.0
                         self.parent_overlay.media_control(c_act)
                         self.mark_dirty()
                         return True
                 for _idx_s, rect, lt in self._lyric_hitboxes:
                     rx, ry, rw, rh = rect
-                    if rx <= event.x <= rx + rw and ry <= event.y <= ry + rh and lt is not None:
+                    if rx <= ex <= rx + rw and ry <= ey <= ry + rh and lt is not None:
                         self.parent_overlay.seek_to_sec(lt)
                         self.mark_dirty()
                         return True
             if self.settings_mode and self.settings_anim > 0.5:
                 for kind, rect, payload in self._setting_hitboxes:
                     rx, ry, rw, rh = rect
-                    if rx <= event.x <= rx + rw and ry <= event.y <= ry + rh:
+                    if rx <= ex <= rx + rw and ry <= ey <= ry + rh:
                         if kind == "slider":
                             self._drag_slider = payload
-                            self._apply_slider_x(payload, event.x)
-                        elif kind in ("tab", "eq_style", "wp_mode", "pill_style"):
+                            self._apply_slider_x(payload, ex)
+                        elif kind in ("tab", "wp_mode"):
                             self._drag_kind = kind
-                            self._apply_drag_kind(kind, event.x)
+                            self._apply_drag_kind(kind, ex)
                         elif kind == "wp_nav" and self.parent_overlay is not None:
                             if payload == "file":
                                 self.parent_overlay.choose_wallpaper_file()
@@ -386,10 +485,17 @@ class LyricsBar(Gtk.Window):
                                     GtkLayerShell.Layer.TOP if APP_SETTINGS[payload] else GtkLayerShell.Layer.BOTTOM,
                                 )
                             self.mark_dirty()
+                        elif kind == "layout_edit" and self.parent_overlay is not None:
+                            self.settings_mode = False
+                            self.expanded = False
+                            self.mark_dirty()
+                            self.parent_overlay.open_layout_editor()
                         elif kind == "reset":
                             APP_SETTINGS.clear()
                             APP_SETTINGS.update(DEFAULT_SETTINGS)
                             save_settings(APP_SETTINGS, immediate=True)
+                            if self.parent_overlay is not None:
+                                self.parent_overlay.apply_layout_live()
                             self.mark_dirty()
                         elif kind == "reload":
                             APP_SETTINGS["clear_cache_ts"] = int(time.time() * 1000)
@@ -398,6 +504,10 @@ class LyricsBar(Gtk.Window):
                             self.settings_mode = False
                             self.mark_dirty()
                         return True
+                self._jelly_dragging = True
+                self._jelly_start = (event.x, event.y)
+                self._jelly_vx = 0.0
+                self._jelly_vy = 0.0
                 return True
             if self._hold_tid is not None:
                 GLib.source_remove(self._hold_tid)
@@ -433,9 +543,15 @@ class LyricsBar(Gtk.Window):
         line_times=None,
         source_label: str = "",
         is_word_line: bool = False,
+        lyrics_loading: bool = False,
+        lyrics_missing: bool = False,
     ) -> None:
         self.is_playing = is_playing
         self.now_pos = now_pos
+        if lyrics_loading != self.lyrics_loading or lyrics_missing != self.lyrics_missing:
+            self.lyrics_loading = lyrics_loading
+            self.lyrics_missing = lyrics_missing
+            self._dirty = True
         self.target_open = 1.0 if visible else 0.0
         if self.target_open > 0.0 and not self.get_visible():
             self.show()
@@ -443,6 +559,7 @@ class LyricsBar(Gtk.Window):
         if not visible and self.expanded:
             self.expanded = False
             self.settings_mode = False
+            self._jelly_dragging = False
             self._dirty = True
         self.line_progress = max(0.0, min(1.0, progress))
         self.bg_progress = max(0.0, min(1.0, bg_progress))
@@ -493,7 +610,12 @@ class LyricsBar(Gtk.Window):
     def _sync_window_height(self) -> None:
         need_full = self.expanded or self.settings_mode or self.expand_anim > 0.004 or self.settings_anim > 0.004
         y_off = int(float(APP_SETTINGS.get("pill_y_offset", 6)))
-        target_h = self.FULL_H if need_full else max(self.COMPACT_H, y_off + 64)
+        _op, _rad, sc_p, _mw = active_pill_geom()
+        sc_p = max(0.70, min(1.55, sc_p))
+        if need_full:
+            target_h = max(self.FULL_H, int(math.ceil(y_off + 340.0 * sc_p + 28.0)))
+        else:
+            target_h = max(self.COMPACT_H, int(math.ceil(y_off + 58.0 * sc_p + 16.0)))
         if target_h != self._win_h:
             self._win_h = target_h
             self.set_size_request(self.WIDTH, target_h)
@@ -552,7 +674,7 @@ class LyricsBar(Gtk.Window):
         else:
             self.settings_anim = target_set
 
-        tab_map = {"lyrics": 0.0, "eq": 1.0, "wp": 2.0, "style": 3.0, "ide": 4.0}
+        tab_map = {"lyrics": 0.0, "wp": 1.0, "ide": 2.0}
         target_tab = tab_map.get(self._settings_tab, 0.0)
         if abs(target_tab - self._tab_anim) > 0.004:
             self._tab_anim += (target_tab - self._tab_anim) * 0.18
@@ -602,6 +724,17 @@ class LyricsBar(Gtk.Window):
         else:
             self.display_bg_progress = self.bg_progress
 
+        if not self._jelly_dragging and (abs(self._jelly_x) > 0.08 or abs(self._jelly_y) > 0.08 or abs(self._jelly_vx) > 0.5 or abs(self._jelly_vy) > 0.5):
+            stiff, damp = 240.0, 14.0
+            self._jelly_vx += (-stiff * self._jelly_x - damp * self._jelly_vx) * dt
+            self._jelly_vy += (-stiff * self._jelly_y - damp * self._jelly_vy) * dt
+            self._jelly_x += self._jelly_vx * dt
+            self._jelly_y += self._jelly_vy * dt
+            changed = True
+        elif not self._jelly_dragging and (self._jelly_x != 0.0 or self._jelly_y != 0.0):
+            self._jelly_x = self._jelly_y = self._jelly_vx = self._jelly_vy = 0.0
+            changed = True
+
         if self._scroll_y > 0.15:
             self._scroll_y *= math.exp(-dt * 9.5)
             changed = True
@@ -623,6 +756,8 @@ class LyricsBar(Gtk.Window):
                 changed = True
             elif self.is_instrumental and APP_SETTINGS.get("show_embers", True):
                 changed = True
+        elif self.expanded and not self.settings_mode and (self.lyrics_loading or self.lyrics_missing) and not self.cur_line:
+            changed = True
         elif prev_open > 0.0 and self.bar_open <= 0.004:
             changed = True
 
@@ -663,6 +798,55 @@ class LyricsBar(Gtk.Window):
             cr.set_source_rgba(0.96, 0.97, 0.99, min(1.0, dot_alpha))
             cr.arc(cx + offset_x, cy + dy, rad, 0, 2.0 * math.pi)
             cr.fill()
+
+    def draw_idle_spinner(self, cr, cx: float, cy: float, alpha: float, fg_rgb) -> None:
+        if alpha <= 0.01:
+            return
+        t = time.monotonic()
+        r_c, g_c, b_c = self.accent_rgb
+        draw_rr = self.settings_panel.draw_rounded_rect
+
+        aura_r = 46.0 + min(22.0, self.energy * 36.0)
+        aura = cairo.RadialGradient(cx, cy - 4.0, 4.0, cx, cy - 4.0, aura_r)
+        aura.add_color_stop_rgba(0.0, r_c, g_c, b_c, (0.20 + min(0.18, self.energy * 0.28)) * alpha)
+        aura.add_color_stop_rgba(1.0, r_c, g_c, b_c, 0.0)
+        cr.set_source(aura)
+        cr.arc(cx, cy - 4.0, aura_r, 0.0, 2.0 * math.pi)
+        cr.fill()
+
+        n_bars = 9
+        bar_w = 5.0
+        gap = 6.0
+        total_w = n_bars * bar_w + (n_bars - 1) * gap
+        x0 = cx - total_w * 0.5
+        mid_i = (n_bars - 1) * 0.5
+        for i in range(n_bars):
+            dist = abs(i - mid_i) / mid_i
+            falloff = 1.0 - dist * 0.52
+            if self.lyrics_loading:
+                wave = 0.5 + 0.5 * math.sin(t * 5.2 - i * 0.58)
+                bh = (10.0 + 30.0 * wave) * falloff
+                ba = (0.38 + 0.54 * wave) * alpha
+            elif self.is_playing:
+                mb_idx = min(len(self.mini_bars) - 1, int(abs(i - mid_i)))
+                live = self.mini_bars[mb_idx] if self.mini_bars else 0.0
+                shimmer = 0.5 + 0.5 * math.sin(t * 2.8 - i * 0.65)
+                bh = max(6.0, (8.0 + 44.0 * live + 8.0 * shimmer) * falloff)
+                ba = (0.52 + 0.44 * min(1.0, live * 1.4 + 0.2 * shimmer)) * alpha
+            else:
+                bh = 6.0 + 6.0 * falloff
+                ba = 0.36 * alpha
+            bx = x0 + i * (bar_w + gap)
+            by = (cy - 4.0) - bh * 0.5
+            col_r = r_c * 0.55 + fg_rgb[0] * 0.45
+            col_g = g_c * 0.55 + fg_rgb[1] * 0.45
+            col_b = b_c * 0.55 + fg_rgb[2] * 0.45
+            cr.set_source_rgba(col_r, col_g, col_b, ba)
+            draw_rr(cr, bx, by, bar_w, bh, bar_w * 0.5)
+            cr.fill()
+
+        label = "Поиск текста…" if self.lyrics_loading else "Без текста"
+        self.renderer.draw_sub_text(cr, label, cx, cy + 40.0, 220.0, 0.58 * alpha, self.meta_font_desc, fg_rgb)
 
     def _draw_media_controls(self, cr, cx: float, pill_y: float, pill_h: float, exp_a: float, alpha: float) -> None:
         a = exp_a * alpha
@@ -762,7 +946,8 @@ class LyricsBar(Gtk.Window):
         exp = ease_in_out_cubic(self.expand_anim)
         max_tw = w - 80
 
-        max_pw = max(400.0, float(APP_SETTINGS.get("pill_max_width", 920)))
+        p_op_cfg, p_rad_cfg, p_sc_cfg, p_mw_cfg = active_pill_geom()
+        max_pw = max(400.0, p_mw_cfg)
         if self.settings_anim > 0.05 and exp > 0.05:
             target_pw = min(w - 32, 460.0)
         elif exp > 0.05:
@@ -791,14 +976,21 @@ class LyricsBar(Gtk.Window):
         compact_h = 36.0 + 16.0 * self.bg_anim
         target_ph = 278.0 + 50.0 * ease_in_out_cubic(self.settings_anim)
         pill_h = (compact_h + (target_ph - compact_h) * exp) * (1.0 - 0.04 * press_p + bounce * 0.85)
-        base_r = float(APP_SETTINGS.get("pill_radius", 12))
+        base_r = p_rad_cfg
         pill_r = base_r + 4.0 * exp + 2.0 * press_p
         pill_x = (w - pill_w) * 0.5
         y_off = float(APP_SETTINGS.get("pill_y_offset", 6))
-        pill_y = -46.0 + (46.0 + y_off) * open_p + 1.5 * press_p
+        if self._bottom_anchor:
+            win_h = widget.get_allocated_height()
+            pill_y = win_h - 12.0 - pill_h + 46.0 * (1.0 - open_p) - 1.5 * press_p
+        else:
+            pill_y = -46.0 + (46.0 + y_off) * open_p + 1.5 * press_p
         alpha = open_p
 
         self.cur_pill_rect = (pill_x, pill_y, pill_w, pill_h)
+        _op, _rad, sc_p, _mw = active_pill_geom()
+        sc_p = max(0.70, min(1.55, sc_p))
+        self._last_pill_scale = sc_p
         self.update_input_region()
 
         r_c, g_c, b_c = self.accent_rgb
@@ -807,13 +999,74 @@ class LyricsBar(Gtk.Window):
         draw_rr = self.settings_panel.draw_rounded_rect
 
         cr.save()
+        jx, jy = self._jelly_x, self._jelly_y
+        if abs(jx) > 0.05 or abs(jy) > 0.05:
+            pcx_j = pill_x + pill_w * 0.5
+            pcy_j = pill_y + pill_h * 0.5
+            sx_j = 1.0 + abs(jx) * 0.0028 - abs(jy) * 0.0018
+            sy_j = 1.0 + abs(jy) * 0.0028 - abs(jx) * 0.0018
+            cr.translate(pcx_j + jx, pcy_j + jy)
+            cr.rotate(jx * 0.0012)
+            cr.scale(sx_j, sy_j)
+            cr.translate(-pcx_j, -pcy_j)
+        if abs(sc_p - 1.0) > 0.002:
+            pcx = pill_x + pill_w * 0.5
+            piv_y = (pill_y + pill_h) if self._bottom_anchor else pill_y
+            cr.translate(pcx, piv_y)
+            cr.scale(sc_p, sc_p)
+            cr.translate(-pcx, -piv_y)
         draw_rr(cr, pill_x, pill_y, pill_w, pill_h, pill_r)
 
         p_style = APP_SETTINGS.get("pill_style", "glass")
-        p_op = max(0.30, min(1.0, float(APP_SETTINGS.get("pill_opacity", 0.78))))
+        p_op = max(0.30, min(1.0, p_op_cfg))
+        c_bg, c_fg, c_border = custom_pill_colors() if p_style == "custom" else ((0.0, 0.0, 0.0), (0.95, 0.96, 1.0), (1.0, 1.0, 1.0))
+        is_custom_dark = p_style == "custom" and (0.299 * c_fg[0] + 0.587 * c_fg[1] + 0.114 * c_fg[2]) < 0.5
+        use_dark_ink = (p_style in ("paper", "kraft", "frost") or is_custom_dark) and self.settings_anim < 0.25
+        custom_fg_arg = c_fg if (p_style == "custom" and self.settings_anim < 0.25) else None
+        fg_rgb = c_fg if (p_style == "custom" and self.settings_anim < 0.25) else (
+            (0.14, 0.12, 0.10) if p_style == "paper" else ((0.20, 0.14, 0.08) if p_style == "kraft" else ((0.09, 0.15, 0.24) if p_style == "frost" else (0.95, 0.96, 1.0)))
+        )
 
-        if p_style == "oled":
-            cr.set_source_rgba(0.0, 0.0, 0.0, min(0.98, p_op + 0.06 * exp) * alpha)
+        c_bg_lum = (0.299 * c_bg[0] + 0.587 * c_bg[1] + 0.114 * c_bg[2]) if p_style == "custom" else 0.0
+        need_dark_settings_bg = self.settings_anim >= 0.20 and (
+            p_style in ("paper", "kraft", "frost", "outline", "minimal") or (p_style == "custom" and c_bg_lum > 0.45)
+        )
+        if need_dark_settings_bg:
+            cr.set_source_rgba(0.06 + r_c * 0.06, 0.07 + g_c * 0.06, 0.10 + b_c * 0.08, min(0.95, max(0.86, p_op)) * alpha)
+            cr.fill_preserve()
+        elif p_style == "custom":
+            cr.set_source_rgba(c_bg[0], c_bg[1], c_bg[2], min(0.99, p_op) * alpha)
+            cr.fill_preserve()
+        elif p_style == "paper":
+            cr.set_source_rgba(0.95, 0.92, 0.87, min(0.98, max(0.72, p_op)) * alpha)
+            cr.fill_preserve()
+        elif p_style == "kraft":
+            cr.set_source_rgba(0.80, 0.71, 0.57, min(0.98, max(0.72, p_op)) * alpha)
+            cr.fill_preserve()
+        elif p_style == "frost":
+            cr.set_source_rgba(0.90, 0.95, 0.99, min(0.92, max(0.55, p_op)) * alpha)
+            cr.fill_preserve()
+        elif p_style == "crt":
+            cr.set_source_rgba(0.02, 0.07, 0.04, min(0.96, p_op + 0.06 * exp) * alpha)
+            cr.fill_preserve()
+        elif p_style == "neon":
+            cr.set_source_rgba(0.05 + r_c * 0.10, 0.05 + g_c * 0.10, 0.09 + b_c * 0.14, min(0.95, p_op * 0.92 + 0.08 * exp) * alpha)
+            cr.fill_preserve()
+        elif p_style == "aurora":
+            aur = cairo.LinearGradient(pill_x, pill_y, pill_x + pill_w, pill_y + pill_h)
+            aur.add_color_stop_rgba(0.0, s0[0] * 0.58, s0[1] * 0.58, s0[2] * 0.62, min(0.94, p_op * 0.90 + 0.08 * exp) * alpha)
+            aur.add_color_stop_rgba(0.5, s1[0] * 0.52, s1[1] * 0.52, s1[2] * 0.58, min(0.94, p_op * 0.88 + 0.08 * exp) * alpha)
+            aur.add_color_stop_rgba(1.0, s2[0] * 0.58, s2[1] * 0.58, s2[2] * 0.62, min(0.94, p_op * 0.90 + 0.08 * exp) * alpha)
+            cr.set_source(aur)
+            cr.fill_preserve()
+        elif p_style == "outline":
+            cr.set_source_rgba(0.04, 0.05, 0.08, min(0.45, p_op * 0.28 + 0.14 * exp) * alpha)
+            cr.fill_preserve()
+        elif p_style == "oled":
+            cr.set_source_rgba(0.0, 0.0, 0.0, min(0.99, p_op + 0.06 * exp) * alpha)
+            cr.fill_preserve()
+        elif p_style == "minimal":
+            cr.set_source_rgba(0.05, 0.06, 0.09, min(0.84, p_op * 0.62 + 0.14 * exp) * alpha)
             cr.fill_preserve()
         elif self.blur_surf is not None:
             cr.save()
@@ -821,7 +1074,7 @@ class LyricsBar(Gtk.Window):
             win_x = (self.mon_w - w) * 0.5
             cr.set_source_surface(self.blur_surf, -win_x, -34.0)
             cr.get_source().set_extend(cairo.EXTEND_PAD)
-            cr.paint_with_alpha(alpha * (0.45 if p_style == "minimal" else 1.0))
+            cr.paint_with_alpha(alpha)
             tint_a = (p_op * 0.72 + 0.22 * exp) * alpha
             cr.set_source_rgba(0.04, 0.04, 0.07, min(0.96, tint_a))
             cr.paint()
@@ -830,34 +1083,144 @@ class LyricsBar(Gtk.Window):
             cr.set_source_rgba(0.08 + r_c * 0.08, 0.08 + g_c * 0.08, 0.11 + b_c * 0.09, min(0.96, p_op + 0.12 * exp) * alpha)
             cr.fill_preserve()
 
-        blob_mult = 1.45 if p_style == "neon" else (0.35 if p_style in ("minimal", "oled") else 1.0)
-        cr.save()
-        cr.clip_preserve()
-        blob_a = (0.14 + 0.24 * exp + min(0.14, self.energy * 0.20)) * blob_mult * alpha
-        for idx_b, (col, fx, fy, spd, rad_k) in enumerate((
-            (s0, 0.25, 0.30, 0.45, 0.65),
-            (s1, 0.78, 0.65, 0.35, 0.70),
-            (s2, 0.50, 0.85, 0.55, 0.55),
-        )):
-            bx = pill_x + pill_w * (fx + 0.14 * math.sin(t_now * spd + idx_b * 2.1))
-            by = pill_y + pill_h * (fy + 0.12 * math.cos(t_now * (spd * 0.8) + idx_b * 1.7))
-            brad = max(pill_w, pill_h) * rad_k
-            grad = cairo.RadialGradient(bx, by, 4.0, bx, by, brad)
-            grad.add_color_stop_rgba(0.0, col[0], col[1], col[2], min(0.85, blob_a))
-            grad.add_color_stop_rgba(0.6, col[0], col[1], col[2], min(0.50, blob_a * 0.35))
-            grad.add_color_stop_rgba(1.0, col[0], col[1], col[2], 0.0)
-            cr.set_source(grad)
-            cr.paint()
-        cr.restore()
+        blob_mult = 2.0 if p_style == "neon" else (1.3 if p_style == "aurora" else (0.10 if p_style == "minimal" else (0.0 if p_style in ("oled", "outline", "paper", "kraft", "frost", "crt", "custom") else 1.0)))
+        if blob_mult > 0.01:
+            cr.save()
+            cr.clip_preserve()
+            blob_a = (0.14 + 0.24 * exp + min(0.14, self.energy * 0.20)) * blob_mult * alpha
+            for idx_b, (col, fx, fy, spd, rad_k) in enumerate((
+                (s0, 0.25, 0.30, 0.45, 0.65),
+                (s1, 0.78, 0.65, 0.35, 0.70),
+                (s2, 0.50, 0.85, 0.55, 0.55),
+            )):
+                bx = pill_x + pill_w * (fx + 0.14 * math.sin(t_now * spd + idx_b * 2.1))
+                by = pill_y + pill_h * (fy + 0.12 * math.cos(t_now * (spd * 0.8) + idx_b * 1.7))
+                brad = max(pill_w, pill_h) * rad_k
+                grad = cairo.RadialGradient(bx, by, 4.0, bx, by, brad)
+                grad.add_color_stop_rgba(0.0, col[0], col[1], col[2], min(0.88, blob_a))
+                grad.add_color_stop_rgba(0.6, col[0], col[1], col[2], min(0.55, blob_a * 0.38))
+                grad.add_color_stop_rgba(1.0, col[0], col[1], col[2], 0.0)
+                cr.set_source(grad)
+                cr.paint()
+            cr.restore()
 
-        edge_mult = (1.8 if p_style == "neon" else (0.55 if p_style == "minimal" else 1.0)) + 1.4 * press_p + 1.2 * self._pop_impulse
-        edge = cairo.LinearGradient(pill_x, pill_y, pill_x + pill_w, pill_y + pill_h)
-        edge.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, min(0.85, 0.20 * edge_mult) * alpha)
-        edge.add_color_stop_rgba(0.5, r_c, g_c, b_c, min(0.95, 0.22 * edge_mult) * alpha)
-        edge.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, min(0.75, 0.12 * edge_mult) * alpha)
-        cr.set_source(edge)
-        cr.set_line_width((1.4 if p_style == "neon" else 1.0) + 0.8 * press_p)
-        cr.stroke()
+        if p_style in ("paper", "kraft") and self.settings_anim < 0.25:
+            cr.save()
+            cr.clip_preserve()
+            grain_a = (0.045 if p_style == "paper" else 0.075) * alpha
+            cr.set_source_rgba(0.28, 0.20, 0.12, grain_a)
+            cr.set_line_width(1.0)
+            gy = pill_y + 3.0
+            while gy < pill_y + pill_h:
+                cr.move_to(pill_x, gy)
+                cr.line_to(pill_x + pill_w, gy)
+                gy += 5.0 if p_style == "paper" else 4.0
+            cr.stroke()
+            cr.restore()
+        elif p_style == "crt":
+            cr.save()
+            cr.clip_preserve()
+            cr.set_source_rgba(0.18, 0.96, 0.44, 0.065 * alpha)
+            cr.set_line_width(1.0)
+            gy = pill_y + 2.0
+            while gy < pill_y + pill_h:
+                cr.move_to(pill_x, gy)
+                cr.line_to(pill_x + pill_w, gy)
+                gy += 3.0
+            cr.stroke()
+            cr.restore()
+        elif p_style == "frost" and self.settings_anim < 0.25:
+            cr.save()
+            cr.clip_preserve()
+            sheen = cairo.LinearGradient(pill_x, pill_y, pill_x + pill_w, pill_y + pill_h)
+            sheen.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.36 * alpha)
+            sheen.add_color_stop_rgba(0.5, 0.85, 0.94, 1.0, 0.06 * alpha)
+            sheen.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.22 * alpha)
+            cr.set_source(sheen)
+            cr.paint()
+            cr.restore()
+        elif p_style == "glass":
+            cr.save()
+            cr.clip_preserve()
+            sheen = cairo.LinearGradient(pill_x, pill_y, pill_x, pill_y + pill_h * 0.55)
+            sheen.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.14 * alpha)
+            sheen.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0)
+            cr.set_source(sheen)
+            cr.paint()
+            cr.restore()
+
+        if p_style == "neon":
+            cr.save()
+            cr.clip_preserve()
+            edge_in = cairo.LinearGradient(pill_x, pill_y, pill_x + pill_w, pill_y + pill_h)
+            edge_in.add_color_stop_rgba(0.0, min(1.0, s0[0] + 0.20), min(1.0, s0[1] + 0.20), min(1.0, s0[2] + 0.20), 0.34 * alpha)
+            edge_in.add_color_stop_rgba(0.5, min(1.0, s1[0] + 0.18), min(1.0, s1[1] + 0.18), min(1.0, s1[2] + 0.18), 0.40 * alpha)
+            edge_in.add_color_stop_rgba(1.0, min(1.0, s2[0] + 0.20), min(1.0, s2[1] + 0.20), min(1.0, s2[2] + 0.20), 0.34 * alpha)
+            cr.set_source(edge_in)
+            cr.set_line_width(7.0)
+            cr.stroke_preserve()
+            cr.restore()
+            edge = cairo.LinearGradient(pill_x, pill_y, pill_x + pill_w, pill_y + pill_h)
+            edge.add_color_stop_rgba(0.0, min(1.0, s0[0] + 0.25), min(1.0, s0[1] + 0.25), min(1.0, s0[2] + 0.25), 0.96 * alpha)
+            edge.add_color_stop_rgba(0.5, min(1.0, s1[0] + 0.20), min(1.0, s1[1] + 0.20), min(1.0, s1[2] + 0.20), 0.98 * alpha)
+            edge.add_color_stop_rgba(1.0, min(1.0, s2[0] + 0.25), min(1.0, s2[1] + 0.25), min(1.0, s2[2] + 0.25), 0.94 * alpha)
+            cr.set_source(edge)
+            cr.set_line_width(1.9 + 0.8 * press_p)
+            cr.stroke()
+        elif p_style == "outline":
+            edge = cairo.LinearGradient(pill_x, pill_y, pill_x + pill_w, pill_y + pill_h)
+            edge.add_color_stop_rgba(0.0, min(1.0, s0[0] + 0.18), min(1.0, s0[1] + 0.18), min(1.0, s0[2] + 0.18), 0.92 * alpha)
+            edge.add_color_stop_rgba(1.0, min(1.0, s2[0] + 0.18), min(1.0, s2[1] + 0.18), min(1.0, s2[2] + 0.18), 0.92 * alpha)
+            cr.set_source(edge)
+            cr.set_line_width(1.6 + 0.6 * press_p)
+            cr.stroke()
+        elif p_style == "aurora":
+            edge = cairo.LinearGradient(pill_x, pill_y, pill_x + pill_w, pill_y + pill_h)
+            edge.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.36 * alpha)
+            edge.add_color_stop_rgba(0.5, min(1.0, s1[0] + 0.25), min(1.0, s1[1] + 0.25), min(1.0, s1[2] + 0.25), 0.44 * alpha)
+            edge.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.26 * alpha)
+            cr.set_source(edge)
+            cr.set_line_width(1.2 + 0.6 * press_p)
+            cr.stroke()
+        elif p_style == "paper" and self.settings_anim < 0.25:
+            cr.set_source_rgba(0.24, 0.19, 0.14, 0.34 * alpha)
+            cr.set_line_width(1.2 + 0.5 * press_p)
+            cr.stroke()
+        elif p_style == "kraft" and self.settings_anim < 0.25:
+            cr.set_source_rgba(0.35, 0.24, 0.13, 0.52 * alpha)
+            cr.set_line_width(1.4 + 0.5 * press_p)
+            cr.set_dash([5.0, 4.0])
+            cr.stroke()
+            cr.set_dash([])
+        elif p_style == "frost" and self.settings_anim < 0.25:
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.72 * alpha)
+            cr.set_line_width(1.3 + 0.5 * press_p)
+            cr.stroke()
+        elif p_style == "crt":
+            cr.set_source_rgba(0.24, 0.96, 0.50, (0.58 + 0.28 * press_p) * alpha)
+            cr.set_line_width(1.4 + 0.6 * press_p)
+            cr.stroke()
+        elif p_style == "custom" and self.settings_anim < 0.25:
+            cr.set_source_rgba(c_border[0], c_border[1], c_border[2], (0.62 + 0.24 * press_p) * alpha)
+            cr.set_line_width(1.3 + 0.5 * press_p)
+            cr.stroke()
+        elif p_style == "minimal":
+            cr.set_source_rgba(1.0, 1.0, 1.0, (0.14 + 0.25 * press_p) * alpha)
+            cr.set_line_width(0.9 + 0.5 * press_p)
+            cr.stroke()
+        elif p_style == "oled":
+            cr.set_source_rgba(r_c * 0.35 + 0.65, g_c * 0.35 + 0.65, b_c * 0.35 + 0.65, (0.28 + 0.35 * press_p) * alpha)
+            cr.set_line_width(1.0 + 0.6 * press_p)
+            cr.stroke()
+        else:
+            edge_mult = 1.0 + 1.4 * press_p + 1.2 * self._pop_impulse
+            edge = cairo.LinearGradient(pill_x, pill_y, pill_x + pill_w, pill_y + pill_h)
+            edge.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, min(0.85, 0.24 * edge_mult) * alpha)
+            edge.add_color_stop_rgba(0.5, r_c, g_c, b_c, min(0.95, 0.24 * edge_mult) * alpha)
+            edge.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, min(0.75, 0.14 * edge_mult) * alpha)
+            cr.set_source(edge)
+            cr.set_line_width(1.0 + 0.8 * press_p)
+            cr.stroke()
 
         draw_rr(cr, pill_x + 8, pill_y + 2, pill_w - 16, pill_h - 4, max(8.0, pill_r - 2))
         cr.clip()
@@ -894,11 +1257,11 @@ class LyricsBar(Gtk.Window):
             if header and self.source_label:
                 header = f"{header}  ·  {self.source_label}"
             if header:
-                tl_col = (r_c * 0.5 + 0.48, g_c * 0.5 + 0.48, b_c * 0.5 + 0.48)
-                self.renderer.draw_sub_text(cr, header, cx, pill_y + 18.0, exp_tw, 0.80 * exp_a * alpha, self.meta_font_desc, tl_col)
+                tl_col = fg_rgb if use_dark_ink else (r_c * 0.5 + 0.48, g_c * 0.5 + 0.48, b_c * 0.5 + 0.48)
+                self.renderer.draw_sub_text(cr, header, cx, pill_y + 18.0, exp_tw, (0.68 if use_dark_ink else 0.80) * exp_a * alpha, self.meta_font_desc, tl_col)
             gx, gy = pill_x + pill_w - 34.0, pill_y + 8.0
             self._gear_rect = (gx - 4.0, gy - 4.0, 28.0, 28.0)
-            self.renderer.draw_sub_text(cr, "⚙", gx + 10.0, gy + 10.0, 22.0, 0.72 * exp_a * alpha, self.meta_font_desc, (0.94, 0.95, 0.99))
+            self.renderer.draw_sub_text(cr, "⚙", gx + 10.0, gy + 10.0, 22.0, 0.72 * exp_a * alpha, self.meta_font_desc, fg_rgb)
             scroll_dy = self._scroll_y
             p2 = self.prev_lines[0] if len(self.prev_lines) > 1 else ""
             p1 = self.prev_lines[1] if len(self.prev_lines) > 1 else self.prev_line
@@ -919,7 +1282,7 @@ class LyricsBar(Gtk.Window):
                     cr.set_source_rgba(1.0, 1.0, 1.0, 0.09 * exp_a * alpha)
                     draw_rr(cr, pill_x + 18.0, ly - 13.0, pill_w - 36.0, 26.0, 8.0)
                     cr.fill()
-                self.renderer.draw_sub_text(cr, ltxt, cx, ly, exp_tw, min(0.98, la + (0.28 if is_hov else 0.0)) * exp_a * alpha, self.exp_font_desc, scale=lsc)
+                self.renderer.draw_sub_text(cr, ltxt, cx, ly, exp_tw, min(0.98, la + (0.28 if is_hov else 0.0)) * exp_a * alpha, self.exp_font_desc, fg_rgb, scale=lsc)
                 if can_pick and lt is not None:
                     self._lyric_hitboxes.append((slot_i, (pill_x + 18.0, ly - 13.0, pill_w - 36.0, 26.0), lt))
         else:
@@ -929,8 +1292,11 @@ class LyricsBar(Gtk.Window):
             self.settings_panel.draw(cr, pill_x, pill_y, pill_w, pill_h, self.settings_anim * alpha)
 
         lyr_vis = 1.0 - self.settings_anim
-        if self.embers_anim > 0.01 and lyr_vis > 0.01 and APP_SETTINGS.get("show_embers", True):
-            self.draw_embers(cr, cx, cy, self.embers_anim * lyr_vis * alpha)
+        if self.embers_anim > 0.01 and lyr_vis > 0.01:
+            if exp > 0.12 and (self.lyrics_loading or self.lyrics_missing) and not self.cur_line:
+                self.draw_idle_spinner(cr, cx, cy, self.embers_anim * lyr_vis * alpha * exp, fg_rgb)
+            elif APP_SETTINGS.get("show_embers", True):
+                self.draw_embers(cr, cx, cy, self.embers_anim * lyr_vis * alpha)
         text_vis = (1.0 - self.embers_anim) * lyr_vis
         use_line_only = not (self.cur_is_word or APP_SETTINGS.get("word_fallback_sweep", False))
         if self.cur_line and text_vis > 0.01:
@@ -938,7 +1304,7 @@ class LyricsBar(Gtk.Window):
                 self.renderer.draw_karaoke_line(
                     cr, self.prev_line, cx, cy - lp * 13.0, cur_max_tw, (1.0 - lp) * text_vis * alpha,
                     self.now_pos, self.prev_words, 1.0, self.accent_rgb, self.font_desc, allow_lift=False,
-                    line_only=use_line_only,
+                    line_only=use_line_only, dark_text=use_dark_ink, fg_rgb=custom_fg_arg,
                 )
             if exp > 0.02:
                 line_y = cy + self._scroll_y * 0.78 + active_ylift * lp
@@ -947,13 +1313,13 @@ class LyricsBar(Gtk.Window):
                 self.renderer.draw_karaoke_line(
                     cr, self.cur_line, cx, line_y, pill_w - 52.0, line_a,
                     self.now_pos, self.cur_words, self.display_progress, self.accent_rgb,
-                    self.exp_font_desc, scale=cur_scale, line_only=use_line_only,
+                    self.exp_font_desc, scale=cur_scale, line_only=use_line_only, dark_text=use_dark_ink,
                 )
                 if self.cur_bg and self.bg_anim > 0.02:
                     self.renderer.draw_karaoke_line(
                         cr, self.cur_bg, cx, line_y + 21.0, pill_w - 64.0, 0.74 * line_a * self.bg_anim,
                         self.now_pos, self.cur_bg_words, self.display_bg_progress, self.accent_rgb,
-                        self.bg_font_desc, scale=0.95, allow_lift=False, line_only=use_line_only,
+                        self.bg_font_desc, scale=0.95, allow_lift=False, line_only=use_line_only, dark_text=use_dark_ink,
                     )
             else:
                 base_cy = cy - 6.0 * self.bg_anim
@@ -961,13 +1327,13 @@ class LyricsBar(Gtk.Window):
                 self.renderer.draw_karaoke_line(
                     cr, self.cur_line, cx, line_y, cur_max_tw, lp * text_vis * alpha,
                     self.now_pos, self.cur_words, self.display_progress, self.accent_rgb, self.font_desc,
-                    line_only=use_line_only,
+                    line_only=use_line_only, dark_text=use_dark_ink, fg_rgb=custom_fg_arg,
                 )
                 if self.cur_bg and self.bg_anim > 0.02:
                     self.renderer.draw_karaoke_line(
                         cr, self.cur_bg, cx, line_y + 15.0, cur_max_tw, 0.74 * lp * self.bg_anim * text_vis * alpha,
                         self.now_pos, self.cur_bg_words, self.display_bg_progress, self.accent_rgb,
-                        self.bg_font_desc, scale=0.95, allow_lift=False, line_only=use_line_only,
+                        self.bg_font_desc, scale=0.95, allow_lift=False, line_only=use_line_only, dark_text=use_dark_ink,
                     )
 
         self._ctrl_hitboxes = []

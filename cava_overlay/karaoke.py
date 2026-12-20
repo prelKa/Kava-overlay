@@ -283,6 +283,8 @@ class KaraokeRenderer:
         scale: float = 1.0,
         allow_lift: bool = True,
         line_only: bool = False,
+        dark_text: bool = False,
+        fg_rgb: tuple[float, float, float] | None = None,
     ) -> None:
         if not text or alpha <= 0.01:
             return
@@ -299,23 +301,34 @@ class KaraokeRenderer:
             cr.translate(-pivot_x, -cy)
 
         r_c, g_c, b_c = accent_rgb
-        sung_rgb = (
-            min(1.0, r_c * 0.10 + 0.90),
-            min(1.0, g_c * 0.10 + 0.90),
-            min(1.0, b_c * 0.10 + 0.90),
-        )
-        glow_k = max(0.0, float(APP_SETTINGS.get("glow_intensity", 1.0)))
+        if fg_rgb is not None:
+            base_rgb = fg_rgb
+            sung_rgb = fg_rgb
+            glow_k = 0.0 if (0.299 * fg_rgb[0] + 0.587 * fg_rgb[1] + 0.114 * fg_rgb[2]) < 0.5 else max(0.0, float(APP_SETTINGS.get("glow_intensity", 1.0)) * 0.5)
+        elif dark_text:
+            base_rgb = (0.14, 0.12, 0.10)
+            sung_rgb = (0.06, 0.05, 0.04)
+            glow_k = 0.0
+        else:
+            base_rgb = (0.95, 0.96, 0.99)
+            sung_rgb = (
+                min(1.0, r_c * 0.10 + 0.90),
+                min(1.0, g_c * 0.10 + 0.90),
+                min(1.0, b_c * 0.10 + 0.90),
+            )
+            glow_k = max(0.0, float(APP_SETTINGS.get("glow_intensity", 1.0)))
         swell_k = max(0.0, float(APP_SETTINGS.get("word_swell", 0.06))) * 0.42
 
         if line_only:
             p = clamp(fallback_progress, 0.0, 1.0)
-            p_soft = 1.0 - (1.0 - p) ** 1.35
+            p_s = p * p * (3.0 - 2.0 * p)
+            p_soft = p * 0.62 + p_s * 0.38
             pad = 8
             sw = max(1, int(math.ceil(cache.logical_w)) + pad * 2)
             sh = max(1, int(math.ceil(cache.logical_h)) + pad * 2)
             ly = pad
 
-            cr.set_source_rgba(0.95, 0.96, 0.99, (0.36 + 0.14 * min(1.0, p / 0.25)) * alpha)
+            cr.set_source_rgba(base_rgb[0], base_rgb[1], base_rgb[2], (0.34 + 0.14 * min(1.0, p / 0.25)) * alpha)
             cr.move_to(tx, ty)
             PangoCairo.show_layout(cr, cache.layout)
 
@@ -327,7 +340,7 @@ class KaraokeRenderer:
             scr.set_operator(cairo.OPERATOR_OVER)
 
             if glow_k > 0.02:
-                scr.set_source_rgba(1.0, 1.0, 1.0, min(0.28, 0.17 * glow_k) * alpha)
+                scr.set_source_rgba(1.0, 1.0, 1.0, min(0.30, 0.18 * glow_k) * alpha)
                 for ox, oy in ((-1.3, 0.0), (1.3, 0.0), (0.0, -1.3), (0.0, 1.3)):
                     scr.move_to(pad - (text_left - tx) + ox, ly + oy)
                     PangoCairo.show_layout(scr, cache.layout)
@@ -335,11 +348,12 @@ class KaraokeRenderer:
             scr.move_to(pad - (text_left - tx), ly)
             PangoCairo.show_layout(scr, cache.layout)
 
-            feather = max(48.0, cache.logical_w * 0.45)
-            edge_x = pad - feather * 0.35 + (cache.logical_w + feather * 1.15) * p_soft
-            grad = cairo.LinearGradient(edge_x - feather, 0, edge_x + feather * 0.35, 0)
+            feather = max(44.0, cache.logical_w * 0.38)
+            pos_x = (pad - feather * 0.16) + (cache.logical_w + feather * 0.98) * p_soft
+            grad = cairo.LinearGradient(pos_x - feather * 0.82, 0, pos_x + feather * 0.16, 0)
             grad.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 1.0)
-            grad.add_color_stop_rgba(0.55, 1.0, 1.0, 1.0, 0.72)
+            grad.add_color_stop_rgba(0.62, 1.0, 1.0, 1.0, 0.78)
+            grad.add_color_stop_rgba(0.86, 1.0, 1.0, 1.0, 0.24)
             grad.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0)
             scr.set_operator(cairo.OPERATOR_DEST_IN)
             scr.set_source(grad)
@@ -354,14 +368,14 @@ class KaraokeRenderer:
             cr.restore()
 
             if glow_k > 0.02 and p_soft < 0.99:
-                fade_in = min(1.0, p_soft / 0.10)
+                fade_in = min(1.0, p_soft / 0.12)
                 fade_out = min(1.0, (1.0 - p_soft) / 0.22)
                 env = (fade_in * fade_in * (3.0 - 2.0 * fade_in)) * (fade_out * fade_out * (3.0 - 2.0 * fade_out))
                 if env > 0.01:
                     hx = text_left + cache.logical_w * p_soft
-                    hr = 34.0
+                    hr = 36.0
                     halo = cairo.RadialGradient(hx, cy, 2.0, hx, cy, hr)
-                    halo.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, min(0.32, 0.16 * glow_k * env * alpha))
+                    halo.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, min(0.32, 0.17 * glow_k * env * alpha))
                     halo.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0)
                     cr.set_source(halo)
                     cr.arc(hx, cy, hr, 0.0, 2.0 * math.pi)
@@ -370,7 +384,7 @@ class KaraokeRenderer:
             return
 
         if not cache.words:
-            cr.set_source_rgba(0.95, 0.96, 0.99, 0.36 * alpha)
+            cr.set_source_rgba(base_rgb[0], base_rgb[1], base_rgb[2], 0.36 * alpha)
             cr.move_to(tx, ty)
             PangoCairo.show_layout(cr, cache.layout)
             sweep_w = max(0.0, cache.logical_w * clamp(fallback_progress, 0.0, 1.0))
@@ -474,7 +488,7 @@ class KaraokeRenderer:
             my = ty - _PAD
 
             if wp < 0.999:
-                cr.set_source_rgba(0.95, 0.96, 0.99, 0.36 * alpha)
+                cr.set_source_rgba(base_rgb[0], base_rgb[1], base_rgb[2], (0.34 if dark_text else 0.36) * alpha)
                 cr.mask_surface(wg.mask, mx, my)
 
             if wp >= 0.999:

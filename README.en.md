@@ -11,9 +11,9 @@ Written primarily for personal use (Bazzite, KDE Plasma 6 Wayland, PipeWire, des
 
 ## Features
 
-- **Lyrics overlay (`cava-overlay`)**: a compact top pill that expands on left-click into a scrollable lyrics card with click-to-seek lines, playback controls (`Previous`, `Play/Pause`, `Next`), and a 5-tab inline settings menu (right-click or gear icon). Modules live in `cava_overlay/`.
+- **Lyrics overlay (`cava-overlay`)**: a compact top pill that expands on left-click into a scrollable lyrics card with click-to-seek lines, playback controls (`Previous`, `Play/Pause`, `Next`), pause-hold behavior, and a draggable 3-tab inline settings menu (`Lyrics`, `Wallpapers`, `VSCodium / VS Code`). A separate visual Layout Editor (right-click → `Макет`) lets you move, resize, and configure the pill and equalizer independently across monitors, with a live-preview style gallery (`glass`, `neon`, `minimal`, `oled`, `aurora`, `outline`, and `custom`) and saved presets. Modules live in `cava_overlay/`.
 - **Lyrics sources**: queries word-level sources in parallel (`SpicyLyrics` with an optional API key, `BetterLyrics` TTML, `LyricsPlus`), Spotify's internal `color-lyrics` web endpoint (not a public developer API, requires `sp_dc`), and `LRCLIB` fallback (Enhanced LRC and duration scaling for `slowed` / `sped up` / `nightcore` tracks). When `sp_dc` is configured, third-party timings are aligned to Spotify's master timestamps. Includes automatic vocal-band offset estimation via CAVA (`±350 ms`, `±160 ms` for `spotify-line`) and smoothing for clipped final words.
-- **Cava visualizer**: transparent bottom-screen equalizer (`wave`, `bars`, `capsules`, `dots`) with multi-monitor support. Captures only Spotify audio through a dedicated PipeWire null-sink (`cava_spotify_tap`).
+- **Cava visualizer**: transparent equalizer attachable to any screen edge (`bottom`, `top`, `left`, `right`) with 10 styles (`bars`, `wave`, `capsules`, `dots`, `mirror`, `line`, `led`, `ribbon`, `peaks`, `blocks`), smooth fade-in/out, and multi-monitor support. Captures only Spotify audio through a dedicated PipeWire null-sink (`cava_spotify_tap`).
 - **Wallpapers (`cava-wallpapers`)**: indexes a local wallpaper directory and picks images matching the current album cover's palette and brightness.
 - **VSCodium / VS Code themes (`cava-ide-setup` + `doki-live.js`)**: auto-detects VSCodium or VS Code, picks a matching dark theme from `unthrottled.doki-theme`, and smoothly updates the wallpaper, character sticker, and in-editor equalizer over a local WebSocket (`127.0.0.1:47891`) without restarting the editor.
 
@@ -86,7 +86,7 @@ systemctl --user restart cava-overlay.service
 ## Usage & wallpapers
 
 - Left-click the pill — expand or collapse the lyrics card.
-- Right-click the pill (or the gear icon) — open inline settings.
+- Right-click the pill (or the gear icon) — open inline settings; the Layout button opens the visual Layout Editor (right-click the pill or equalizer for per-element settings, `Esc` to exit).
 - `Ctrl` + scroll wheel on the pill — nudge the current track's sync offset by `±50 ms` (saved in `~/.config/cava-overlay/sync_offsets.json`).
 - Manage local wallpapers:
 

@@ -50,14 +50,36 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "show_mini_wave": True,
     "pill_max_width": 920,
     "pill_y_offset": 6,
+    "pill_x": None,
+    "pill_y": None,
+    "pill_scale": 1.0,
     "pill_style": "glass",
     "pill_opacity": 0.78,
     "pill_radius": 12,
+    "pill_custom_hue": 0.62,
+    "pill_custom_luma": 0.14,
+    "pill_custom_text": 0.96,
+    "pill_custom_opacity": 0.84,
+    "pill_custom_radius": 12,
+    "pill_custom_scale": 1.0,
+    "pill_custom_width": 700,
+    "pill_presets": [],
+    "eq_presets": [],
     "eq_style": "bars",
     "eq_bars": 72,
     "eq_height": 220,
+    "eq_width_pct": 1.0,
+    "eq_x": 0.5,
+    "eq_edge": "bottom",
+    "eq_margin": 0,
     "eq_smooth": 0.22,
     "eq_gap": 0.35,
+    "sec_eq_edge": "top",
+    "sec_eq_height": 220,
+    "sec_eq_width_pct": 1.0,
+    "sec_eq_x": 0.5,
+    "sec_eq_margin": 0,
+    "sec_eq_style": "",
     "wp_enabled": True,
     "codium_doki_sync": True,
     "ide_eq_enabled": True,
@@ -115,6 +137,36 @@ def _write_settings_now(snapshot: dict[str, Any]) -> None:
         _last_written_mtime = os.path.getmtime(SETTINGS_PATH)
     except Exception as exc:
         log.warning("Failed to save settings to %s: %s", SETTINGS_PATH, exc)
+
+
+def active_pill_geom(cfg: dict[str, Any] | None = None) -> tuple[float, float, float, float]:
+    src = APP_SETTINGS if cfg is None else cfg
+    if src.get("pill_style", "glass") == "custom":
+        return (
+            float(src.get("pill_custom_opacity", 0.84)),
+            float(src.get("pill_custom_radius", 12)),
+            float(src.get("pill_custom_scale", 1.0)),
+            float(src.get("pill_custom_width", 700)),
+        )
+    return (
+        float(src.get("pill_opacity", 0.78)),
+        float(src.get("pill_radius", 12)),
+        float(src.get("pill_scale", 1.0)),
+        float(src.get("pill_max_width", 920)),
+    )
+
+
+def custom_pill_colors(cfg: dict[str, Any] | None = None) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]:
+    src = APP_SETTINGS if cfg is None else cfg
+    hue = clamp(float(src.get("pill_custom_hue", 0.62)), 0.0, 1.0)
+    lum = clamp(float(src.get("pill_custom_luma", 0.14)), 0.0, 1.0)
+    txt = clamp(float(src.get("pill_custom_text", 0.96)), 0.0, 1.0)
+    sat = 0.48 if 0.06 < lum < 0.94 else 0.0
+    bg = colorsys.hls_to_rgb(hue, lum, sat)
+    b_lum = clamp(lum + (0.28 if lum < 0.5 else -0.24), 0.0, 1.0)
+    border = colorsys.hls_to_rgb(hue, b_lum, min(0.80, sat + 0.20))
+    fg = (txt, txt, txt)
+    return bg, fg, border
 
 
 def save_settings(cfg: dict[str, Any], immediate: bool = False) -> None:

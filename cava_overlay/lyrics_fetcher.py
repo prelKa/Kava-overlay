@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 import hashlib
 import hmac
 import json
@@ -294,6 +294,25 @@ def fetch_betterlyrics(artist: str, title: str, album: str, duration_s: float) -
     return line_fb
 
 
+def _meta_title_matches(req_title: str, got_title: str) -> bool:
+    if not req_title or not got_title:
+        return True
+    req_clean = re.sub(r"\s+-\s+.*$", "", CLEAN_TITLE_RE.sub("", req_title)).strip().lower()
+    got_clean = re.sub(r"\s+-\s+.*$", "", CLEAN_TITLE_RE.sub("", got_title)).strip().lower()
+    req_tokens = re.findall(r"[a-zа-яё0-9]+", req_clean)
+    got_tokens = re.findall(r"[a-zа-яё0-9]+", got_clean)
+    if not req_tokens or not got_tokens:
+        return True
+    if req_tokens == got_tokens:
+        return True
+    req_set, got_set = set(req_tokens), set(got_tokens)
+    if len(req_set) <= 3 and req_set != got_set:
+        return False
+    if len(got_set - req_set) >= 2 or len(req_set - got_set) >= 2:
+        return False
+    return True
+
+
 def fetch_lyricsplus(artist: str, title: str, album: str, duration_s: float) -> LyricsResult | None:
     clean_title = CLEAN_TITLE_RE.sub("", title).strip() or title
     data = None
@@ -333,6 +352,9 @@ def fetch_lyricsplus(artist: str, title: str, album: str, duration_s: float) -> 
             return None
 
     meta_title = meta.get("title") or ""
+    if meta_title and not _meta_title_matches(title, meta_title):
+        log.debug("LyricsPlus title mismatch: req=%r got=%r", title, meta_title)
+        return None
     req_variants = {v.lower() for v in VARIANT_TAG_RE.findall(title)}
     got_variants = {v.lower() for v in VARIANT_TAG_RE.findall(meta_title)}
     if got_variants - req_variants:
@@ -445,6 +467,8 @@ def fetch_lrclib(artist: str, title: str, album: str, duration_s: float) -> tupl
         )
         data = _http_get_json(url, timeout=4.5)
         if isinstance(data, dict):
+            if data.get("instrumental") is True and not data.get("syncedLyrics"):
+                return LyricsResult(lines=[], is_synced=True, is_word_synced=False, source="instrumental"), None
             if data.get("syncedLyrics"):
                 lines, is_word = parse_lrc(data["syncedLyrics"])
                 mdur = float(data.get("duration") or 0)
@@ -527,19 +551,26 @@ def fetch_synced_lyrics(
     lrc_res = None
     lrc_plain = None
 
-    with ThreadPoolExecutor(max_workers=5, thread_name_prefix="lyrics") as pool:
+    pool = ThreadPoolExecutor(max_workers=5, thread_name_prefix="lyrics")
+    try:
         futs = {
-            "spotify": pool.submit(fetch_spotify_official_lyrics, track_id),
-            "spicy": pool.submit(fetch_spicy_lyrics, track_id) if _get_spicy_api_key() else None,
-            "betterlyrics": pool.submit(fetch_betterlyrics, artist, title, album, duration_s) if use_word_sources else None,
-            "lyricsplus": pool.submit(fetch_lyricsplus, artist, title, album, duration_s) if use_word_sources else None,
-            "lrclib": pool.submit(fetch_lrclib, artist, title, album, duration_s) if use_lrclib else None,
+            name: fut
+            for name, fut in (
+                ("spotify", pool.submit(fetch_spotify_official_lyrics, track_id)),
+                ("spicy", pool.submit(fetch_spicy_lyrics, track_id) if _get_spicy_api_key() else None),
+                ("betterlyrics", pool.submit(fetch_betterlyrics, artist, title, album, duration_s) if use_word_sources else None),
+                ("lyricsplus", pool.submit(fetch_lyricsplus, artist, title, album, duration_s) if use_word_sources else None),
+                ("lrclib", pool.submit(fetch_lrclib, artist, title, album, duration_s) if use_lrclib else None),
+            )
+            if fut is not None
         }
+        done, _pending = wait(list(futs.values()), timeout=6.0)
         for name, fut in futs.items():
-            if fut is None:
+            if fut not in done:
+                log.info("Lyrics source %s timed out for %s — %s", name, artist, title)
                 continue
             try:
-                val = fut.result(timeout=6.0)
+                val = fut.result()
             except Exception as exc:
                 log.debug("Lyrics source %s error: %s", name, exc)
                 continue
@@ -553,6 +584,8 @@ def fetch_synced_lyrics(
                 lp_res = val
             elif name == "lrclib" and val is not None:
                 lrc_res, lrc_plain = val
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     sp_lines: list[LyricLine] | None = None
     sp_plain: str | None = None
@@ -574,12 +607,19 @@ def fetch_synced_lyrics(
             log.info("Rejected %s: timestamps diverge from Spotify", res.source)
         return ok
 
+    def _looks_sparse_vs(cand: LyricsResult | None, ref: LyricsResult | None) -> bool:
+        if not cand or not cand.lines or not ref or not ref.lines:
+            return False
+        n_c = sum(1 for ln in cand.lines if ln.text.strip())
+        n_r = sum(1 for ln in ref.lines if ln.text.strip())
+        return n_c <= 6 and n_r >= max(n_c * 2, 10)
+
     chosen: LyricsResult | None = None
     if spicy_res and spicy_res.lines and spicy_res.is_word_synced:
         chosen = spicy_res
-    elif bl_res and bl_res.is_word_synced and _matches_spotify(bl_res):
+    elif bl_res and bl_res.is_word_synced and _matches_spotify(bl_res) and not _looks_sparse_vs(bl_res, lrc_res):
         chosen = bl_res
-    elif lp_res and lp_res.is_word_synced and _matches_spotify(lp_res):
+    elif lp_res and lp_res.is_word_synced and _matches_spotify(lp_res) and not _looks_sparse_vs(lp_res, lrc_res):
         chosen = lp_res
     elif lrc_res and lrc_res.is_word_synced and _matches_spotify(lrc_res):
         chosen = lrc_res
@@ -587,9 +627,9 @@ def fetch_synced_lyrics(
         chosen = LyricsResult(lines=sp_lines, is_synced=True, is_word_synced=False, source="spotify-line")
     elif spicy_res and spicy_res.lines:
         chosen = spicy_res
-    elif bl_res and bl_res.lines:
+    elif bl_res and bl_res.lines and not _looks_sparse_vs(bl_res, lrc_res):
         chosen = bl_res
-    elif lp_res and lp_res.lines:
+    elif lp_res and lp_res.lines and not _looks_sparse_vs(lp_res, lrc_res):
         chosen = lp_res
     elif lrc_res and lrc_res.lines:
         chosen = lrc_res

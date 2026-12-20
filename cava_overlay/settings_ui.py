@@ -13,7 +13,7 @@ from .ide_sync import detect_ide_env
 
 class SettingsPanel:
 
-    TAB_KEYS = ("lyrics", "eq", "wp", "style", "ide")
+    TAB_KEYS = ("lyrics", "wp", "ide")
 
     def __init__(self, bar) -> None:
         self.bar = bar
@@ -34,9 +34,7 @@ class SettingsPanel:
         r_c, g_c, b_c = b.accent_rgb
         tab_defs = (
             ("lyrics", "Лирика"),
-            ("eq", "Эквалайзер"),
             ("wp", "Обои"),
-            ("style", "Стиль"),
             ("ide", detect_ide_env()["label"]),
         )
         gap = 6.0
@@ -301,20 +299,7 @@ class SettingsPanel:
             return
         b = self.bar
         ty_cur, is_interactive, bx0 = y, tab_alpha > 0.5, x0 + slide_x
-        if tab_name == "eq":
-            styles = [("bars", "Столбики"), ("wave", "Волна"), ("capsules", "Капсулы"), ("dots", "Точки")]
-            self._draw_selector(cr, bx0, ty_cur, inner_w, styles, APP_SETTINGS.get("eq_style", "bars"), "eq_style_pos", "eq_style", 6.0, tab_alpha, is_interactive)
-            ty_cur += 32.0
-            sliders = [
-                ("eq_height", "Высота", 80, 340, 10, True, lambda v: f"{int(round(v))} px"),
-                ("eq_bars", "Полосы", 24, 72, 4, True, lambda v: f"{int(round(v))}"),
-                ("eq_smooth", "Плавность", 0.08, 0.65, 0.02, False, lambda v: f"{v:.2f}"),
-                ("eq_gap", "Промежуток", 0.10, 0.65, 0.03, False, lambda v: f"{int(round(v * 100))}%"),
-            ]
-            toggles = [("show_bottom_cava", "Нижний эквалайзер")] + (
-                [("show_secondary_cava", "Второй монитор")] if b.has_secondary_mon else []
-            )
-        elif tab_name == "wp":
+        if tab_name == "wp":
             modes = [("random", "Авто"), ("parallax", "Слайд"), ("parallax_up", "Вверх"), ("keynote_zoom", "Зум"), ("fade", "Фейд"), ("p3_wipe", "P3"), ("p5_cut", "P5")]
             self._draw_selector(cr, bx0, ty_cur, inner_w, modes, APP_SETTINGS.get("wp_trans_mode", "random"), "wp_mode_pos", "wp_mode", 4.0, tab_alpha, is_interactive)
             ty_cur += 34.0
@@ -324,19 +309,16 @@ class SettingsPanel:
             ty_cur += 4.0
             self._draw_wp_picker(cr, bx0, ty_cur, inner_w, tab_alpha, is_interactive)
             ty_cur += 44.0
-            self._draw_toggles(cr, bx0, ty_cur + 4.0 + (1.0 - sa) * 16.0, inner_w, [("wp_enabled", "Смена обоев под трек")], tab_alpha, is_interactive)
+            self._draw_toggles(
+                cr,
+                bx0,
+                ty_cur + 4.0 + (1.0 - sa) * 16.0,
+                inner_w,
+                [("wp_enabled", "Смена обоев под трек")],
+                tab_alpha,
+                is_interactive,
+            )
             return
-        elif tab_name == "style":
-            styles = [("glass", "Стекло"), ("neon", "Неон"), ("minimal", "Минимал"), ("oled", "OLED")]
-            self._draw_selector(cr, bx0, ty_cur, inner_w, styles, APP_SETTINGS.get("pill_style", "glass"), "pill_style_pos", "pill_style", 6.0, tab_alpha, is_interactive)
-            ty_cur += 32.0
-            sliders = [
-                ("pill_opacity", "Прозрачность", 0.35, 1.0, 0.03, False, lambda v: f"{int(round(v * 100))}%"),
-                ("pill_radius", "Радиус углов", 6, 22, 1, True, lambda v: f"{int(round(v))} px"),
-                ("pill_max_width", "Ширина пилюли", 520, 1280, 20, True, lambda v: f"{int(round(v))} px"),
-                ("pill_y_offset", "Отступ сверху", 0, 60, 1, True, lambda v: f"{int(round(v))} px"),
-            ]
-            toggles = [("show_mini_wave", "Мини-эквалайзер")]
         elif tab_name == "ide":
             sliders = [
                 ("ide_eq_opacity", "Прозрачность EQ", 0.05, 0.55, 0.02, False, lambda v: f"{int(round(v * 100))}%"),
@@ -364,9 +346,12 @@ class SettingsPanel:
             ]
 
         ty_cur = self._draw_sliders(cr, bx0, ty_cur, inner_w, sliders, sa, tab_alpha, is_interactive)
-        if tab_name == "lyrics":
-            ty_cur += 4.0
-        self._draw_toggles(cr, bx0, ty_cur + 4.0 + (1.0 - sa) * 16.0, inner_w, toggles, tab_alpha, is_interactive)
+        if len(toggles) == 4:
+            row_y = ty_cur + 2.0 + (1.0 - sa) * 16.0
+            self._draw_toggles(cr, bx0, row_y, inner_w, toggles[:2], tab_alpha, is_interactive)
+            self._draw_toggles(cr, bx0, row_y + 30.0, inner_w, toggles[2:], tab_alpha, is_interactive)
+        else:
+            self._draw_toggles(cr, bx0, ty_cur + 4.0 + (1.0 - sa) * 16.0, inner_w, toggles, tab_alpha, is_interactive)
 
     def draw(self, cr, pill_x: float, pill_y: float, pill_w: float, pill_h: float, alpha: float) -> None:
         del pill_h
@@ -416,20 +401,34 @@ class SettingsPanel:
                 cr, x0, y, inner_w, tname, max(0.0, 1.0 - abs(b._tab_anim - ti)) * sa * alpha, (ti - b._tab_anim) * 22.0, sa
             )
 
-        y += 4.0 * 28.0 + 32.0 + 4.0 + 38.0
-        aw = (inner_w - 16.0) / 3.0
+        y += 4.0 * 28.0 + 32.0 + 10.0 + 38.0
+        btns = (
+            ("reset", "Сброс"),
+            ("reload", "Обновить"),
+            ("layout_edit", "Макет"),
+            ("close_settings", "Готово"),
+        )
+        gap = 6.0
+        aw = (inner_w - gap * (len(btns) - 1)) / len(btns)
         a_y = y + 2.0 + (1.0 - sa) * 20.0
-        for ai, (kind, label) in enumerate((("reset", "Сброс"), ("reload", "Обновить текст"), ("close_settings", "Готово"))):
-            ax = x0 + ai * (aw + 8.0)
+        for ai, (kind, label) in enumerate(btns):
+            ax = x0 + ai * (aw + gap)
             is_done = kind == "close_settings"
+            is_layout = kind == "layout_edit"
             hov_a = b._anim_val(f"hov_{kind}", 1.0 if b._hover_key == kind else 0.0)
-            cr.set_source_rgba(
-                r_c if is_done else 1.0,
-                g_c if is_done else 1.0,
-                b_c if is_done else 1.0,
-                ((0.22 + 0.10 * hov_a) if is_done else (0.07 + 0.07 * hov_a)) * sa * alpha,
-            )
+            if is_done:
+                col_bg = (r_c, g_c, b_c, (0.22 + 0.10 * hov_a) * sa * alpha)
+            elif is_layout:
+                col_bg = (r_c, g_c, b_c, (0.14 + 0.10 * hov_a) * sa * alpha)
+            else:
+                col_bg = (1.0, 1.0, 1.0, (0.07 + 0.07 * hov_a) * sa * alpha)
+            cr.set_source_rgba(*col_bg)
             self.draw_rounded_rect(cr, ax, a_y, aw, 27.0, 9.0)
             cr.fill()
-            b.renderer.draw_sub_text(cr, label, ax + aw * 0.5, a_y + 13.5, aw - 8.0, 0.92 * sa * alpha, b.meta_font_desc, (0.96, 0.97, 1.0))
+            if is_layout:
+                cr.set_source_rgba(r_c, g_c, b_c, (0.35 + 0.25 * hov_a) * sa * alpha)
+                cr.set_line_width(1.0)
+                self.draw_rounded_rect(cr, ax, a_y, aw, 27.0, 9.0)
+                cr.stroke()
+            b.renderer.draw_sub_text(cr, label, ax + aw * 0.5, a_y + 13.5, aw - 6.0, 0.92 * sa * alpha, b.meta_font_desc, (0.96, 0.97, 1.0))
             b._setting_hitboxes.append((kind, (ax, a_y, aw, 27.0), None))
