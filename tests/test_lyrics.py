@@ -1,3 +1,4 @@
+import time
 import unittest
 from unittest.mock import patch
 
@@ -265,6 +266,40 @@ class TestLyricsParsing(unittest.TestCase):
             m_lp.assert_not_called()
             self.assertFalse(res.is_word_synced)
             self.assertEqual(res.source, "lrclib-line")
+        finally:
+            APP_SETTINGS["use_lyricsplus"] = old_val
+
+    def test_early_return_on_fast_word_sync(self) -> None:
+        old_val = APP_SETTINGS.get("use_lyricsplus", True)
+        APP_SETTINGS["use_lyricsplus"] = True
+        fast_lines = [
+            LyricLine(
+                start=float(i * 3 + 1),
+                end=float(i * 3 + 3),
+                text=f"Line number {i}",
+                words=[WordSpan(float(i * 3 + 1), float(i * 3 + 2), "Line", 0, 4)],
+            )
+            for i in range(8)
+        ]
+        fast_res = LyricsResult(lines=fast_lines, is_synced=True, is_word_synced=True, source="betterlyrics-word")
+
+        def slow_lrclib(*_args, **_kwargs):
+            time.sleep(0.9)
+            return None, None
+
+        try:
+            t0 = time.monotonic()
+            with (
+                patch("cava_overlay.lyrics_fetcher._get_spicy_api_key", return_value=""),
+                patch("cava_overlay.lyrics_fetcher._get_spotify_sp_dc", return_value=""),
+                patch("cava_overlay.lyrics_fetcher.fetch_betterlyrics", return_value=fast_res),
+                patch("cava_overlay.lyrics_fetcher.fetch_lyricsplus", return_value=None),
+                patch("cava_overlay.lyrics_fetcher.fetch_lrclib", side_effect=slow_lrclib),
+            ):
+                res = fetch_synced_lyrics("Artist", "Song", "", 60.0)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(res.source, "betterlyrics-word")
+            self.assertLess(elapsed, 0.45)
         finally:
             APP_SETTINGS["use_lyricsplus"] = old_val
 

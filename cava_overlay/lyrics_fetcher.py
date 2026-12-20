@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import hashlib
 import hmac
 import json
@@ -561,10 +561,11 @@ def fetch_synced_lyrics(
     lrc_res = None
     lrc_plain = None
 
+    has_sp_dc = bool(_get_spotify_sp_dc())
     futs = {
         name: fut
         for name, fut in (
-            ("spotify", _FETCH_POOL.submit(fetch_spotify_official_lyrics, track_id)),
+            ("spotify", _FETCH_POOL.submit(fetch_spotify_official_lyrics, track_id) if has_sp_dc else None),
             ("spicy", _FETCH_POOL.submit(fetch_spicy_lyrics, track_id) if (use_word_sources and _get_spicy_api_key()) else None),
             ("betterlyrics", _FETCH_POOL.submit(fetch_betterlyrics, artist, title, album, duration_s) if use_word_sources else None),
             ("lyricsplus", _FETCH_POOL.submit(fetch_lyricsplus, artist, title, album, duration_s) if use_word_sources else None),
@@ -572,26 +573,57 @@ def fetch_synced_lyrics(
         )
         if fut is not None
     }
-    done, _pending = wait(list(futs.values()), timeout=6.0)
-    for name, fut in futs.items():
-        if fut not in done:
-            log.info("Lyrics source %s timed out for %s — %s", name, artist, title)
-            continue
-        try:
-            val = fut.result()
-        except Exception as exc:
-            log.debug("Lyrics source %s error: %s", name, exc)
-            continue
-        if name == "spotify":
-            sp_official = val
-        elif name == "spicy":
-            spicy_res = val
-        elif name == "betterlyrics":
-            bl_res = val
-        elif name == "lyricsplus":
-            lp_res = val
-        elif name == "lrclib" and val is not None:
-            lrc_res, lrc_plain = val
+    fut_to_name = {fut: name for name, fut in futs.items()}
+    pending = set(futs.values())
+    deadline = t0 + 6.0
+    word_ready_at: float | None = None
+
+    while pending:
+        now = time.monotonic()
+        rem = deadline - now
+        if rem <= 0.0:
+            break
+        sp_fut = futs.get("spotify")
+        if word_ready_at is not None and sp_fut in pending:
+            sp_rem = (word_ready_at + 1.5) - now
+            if sp_rem <= 0.0:
+                break
+            rem = min(rem, sp_rem)
+        done, pending = wait(pending, timeout=rem, return_when=FIRST_COMPLETED)
+        if not done:
+            break
+        for fut in done:
+            name = fut_to_name[fut]
+            try:
+                val = fut.result()
+            except Exception as exc:
+                log.debug("Lyrics source %s error: %s", name, exc)
+                continue
+            if name == "spotify":
+                sp_official = val
+            elif name == "spicy":
+                spicy_res = val
+            elif name == "betterlyrics":
+                bl_res = val
+            elif name == "lyricsplus":
+                lp_res = val
+            elif name == "lrclib" and val is not None:
+                lrc_res, lrc_plain = val
+
+        if spicy_res and spicy_res.lines and spicy_res.is_word_synced:
+            break
+        has_full_word = any(
+            res and res.is_word_synced and sum(1 for ln in res.lines if ln.text.strip()) >= 7
+            for res in (bl_res, lp_res)
+        )
+        if has_full_word:
+            if sp_fut not in pending:
+                break
+            if word_ready_at is None:
+                word_ready_at = time.monotonic()
+
+    for fut in pending:
+        log.info("Lyrics source %s skipped/timed out for %s — %s", fut_to_name[fut], artist, title)
 
     if not use_word_sources and lrc_res and lrc_res.is_word_synced:
         lrc_res = LyricsResult(

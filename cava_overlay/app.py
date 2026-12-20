@@ -222,7 +222,8 @@ class CavaOverlay(Gtk.Window):
         if display is not None:
             display.connect("monitor-added", self._schedule_reexec)
             display.connect("monitor-removed", self._schedule_reexec)
-        GLib.timeout_add(16, self.on_tick)
+        self._tick_ms = 16
+        GLib.timeout_add(self._tick_ms, self.on_tick)
 
     def _schedule_reexec(self, *_args) -> None:
         if self._reexec_timer is not None:
@@ -901,6 +902,33 @@ class CavaOverlay(Gtk.Window):
         self._last_lyric_snap = snap
         return snap
 
+    def _next_tick_ms(self) -> int:
+        lb = self.lyrics_bar
+        anim_active = (
+            self.trans_active
+            or self.eq_vis_main > 0.01
+            or self.eq_vis_sec > 0.01
+            or self._last_eq_nonzero
+            or lb.settings_mode
+            or lb.expanded
+            or lb.bar_open > 0.01
+            or lb.target_open > 0.01
+            or (0.005 < lb.expand_anim < 0.995)
+            or (0.005 < lb.settings_anim < 0.995)
+        )
+        if self.spotify.playing or self._layout_editor is not None or anim_active:
+            return 16
+        if self.current_track_key is not None:
+            return 120
+        return 500
+
+    def _reschedule_tick(self, ms: int) -> bool:
+        if ms == self._tick_ms:
+            return True
+        self._tick_ms = ms
+        GLib.timeout_add(ms, self.on_tick)
+        return False
+
     def _step_eq_smooth(self, active: bool) -> tuple[bool, bool]:
         eq_dec = max(0.06, min(0.75, float(APP_SETTINGS.get("eq_smooth", 0.22))))
         eq_att = min(0.85, eq_dec * 2.4)
@@ -958,7 +986,7 @@ class CavaOverlay(Gtk.Window):
             self._ed_tick = (getattr(self, "_ed_tick", 0) + 1) & 1
             if animating or (self._ed_tick == 0 and ed._drag_target is None):
                 ed.queue_draw()
-            return True
+            return self._reschedule_tick(16)
 
         self.lyrics_bar.set_state(
             visible=show_bar,
@@ -1087,7 +1115,7 @@ class CavaOverlay(Gtk.Window):
                 "gap": float(APP_SETTINGS.get("eq_gap", GAP_RATIO)),
                 "vis": ide_eq_vis,
             })
-        return True
+        return self._reschedule_tick(self._next_tick_ms())
 
     @staticmethod
     def _queue_eq_dirty(ov, dirty_span: int) -> None:
