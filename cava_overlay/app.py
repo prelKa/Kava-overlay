@@ -854,7 +854,10 @@ class CavaOverlay(Gtk.Window):
 
         if not ln.text:
             if idx > 0 and (end_t - start_t) < 3.5 and prevs[1]:
-                return True, now_pos, prevs[1], lines[idx - 1].words, 1.0, [prevs[0], ""], upcoming, "", [], 0.0
+                held_idx = next((j for j in range(idx - 1, -1, -1) if lines[j].text), idx - 1)
+                held_prevs, held_prevs_ts = prev_nonempty(held_idx - 1)
+                self._cur_line_times = held_prevs_ts + upcoming_ts
+                return True, now_pos, prevs[1], lines[held_idx].words, 1.0, held_prevs, upcoming, "", [], 0.0
             if not upcoming[0]:
                 self._cur_lyric_key = None
                 return False, now_pos, "", [], 0.0, ["", ""], upcoming, "", [], 0.0
@@ -973,6 +976,8 @@ class CavaOverlay(Gtk.Window):
             show_bar = False
         if show_bar and not line and not self.lyrics_bar.expanded and not APP_SETTINGS.get("show_embers", True):
             show_bar = False
+        if self.lyrics_bar.settings_mode:
+            show_bar = True
 
         energy = sum(self.smooth[:16]) / 16.0 if self.smooth else 0.0
         mini = [sum(self.smooth[i * 10 : (i + 1) * 10]) / 10.0 for i in range(5)] if self.smooth else [0.0] * 5

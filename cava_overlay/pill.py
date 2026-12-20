@@ -592,6 +592,8 @@ class LyricsBar(Gtk.Window):
             self.lyrics_loading = lyrics_loading
             self.lyrics_missing = lyrics_missing
             self._dirty = True
+        if self.settings_mode:
+            visible = True
         self.target_open = 1.0 if visible else 0.0
         if self.target_open > 0.0 and not self.get_visible():
             self.show()
