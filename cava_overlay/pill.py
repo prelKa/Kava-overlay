@@ -10,6 +10,7 @@ from gi.repository import Gdk, GLib, Gtk, GtkLayerShell, Pango
 from .config import APP_SETTINGS, DEFAULT_SETTINGS, DEFAULT_STOPS, WALLPAPER_DIR, active_pill_geom, custom_pill_colors, ease_in_out_cubic, save_settings
 from .lyrics_models import WordSpan
 from .karaoke import KaraokeRenderer
+from .i18n import tr
 from .settings_ui import SettingsPanel
 
 
@@ -476,6 +477,11 @@ class LyricsBar(Gtk.Window):
                             else:
                                 self.parent_overlay.step_manual_wallpaper(payload)
                             self.mark_dirty()
+                        elif kind == "lang":
+                            if payload in ("ru", "en"):
+                                APP_SETTINGS["language"] = payload
+                                save_settings(APP_SETTINGS, immediate=True)
+                                self.mark_dirty()
                         elif kind == "toggle":
                             APP_SETTINGS[payload] = not bool(APP_SETTINGS.get(payload, True))
                             save_settings(APP_SETTINGS, immediate=True)
@@ -845,7 +851,7 @@ class LyricsBar(Gtk.Window):
             draw_rr(cr, bx, by, bar_w, bh, bar_w * 0.5)
             cr.fill()
 
-        label = "Поиск текста…" if self.lyrics_loading else "Без текста"
+        label = tr("searching_lyrics") if self.lyrics_loading else tr("no_lyrics")
         self.renderer.draw_sub_text(cr, label, cx, cy + 40.0, 220.0, 0.58 * alpha, self.meta_font_desc, fg_rgb)
 
     def _draw_media_controls(self, cr, cx: float, pill_y: float, pill_h: float, exp_a: float, alpha: float) -> None:

@@ -9,6 +9,7 @@ from gi.repository import Gdk, Gtk, GtkLayerShell, Pango, PangoCairo
 
 from .config import APP_SETTINGS, DEFAULT_SETTINGS, EQ_HEIGHT, active_pill_geom, clamp, custom_pill_colors, ease_in_out_cubic, save_settings
 from .equalizer import draw_equalizer_bars
+from .i18n import tr
 
 
 _PILL_STYLE_PRESETS = {
@@ -21,35 +22,33 @@ _PILL_STYLE_PRESETS = {
     "custom": (0.84, 12, 0.8),
 }
 
-_PILL_STYLES = (
-    ("glass", "Стекло"),
-    ("neon", "Неон"),
-    ("minimal", "Минимал"),
-    ("oled", "OLED"),
-    ("aurora", "Аврора"),
-    ("outline", "Контур"),
-    ("custom", "Свой"),
-)
-_ALL_PILL_STYLE_NAMES = {
-    **dict(_PILL_STYLES),
-    "paper": "Бумага",
-    "kraft": "Крафт",
-    "frost": "Лёд",
-    "crt": "CRT",
-}
-_EQ_STYLES = (
-    ("bars", "Столбики"),
-    ("wave", "Волна"),
-    ("capsules", "Капсулы"),
-    ("dots", "Точки"),
-    ("mirror", "Зеркало"),
-    ("line", "Линия"),
-    ("led", "Сегменты"),
-    ("ribbon", "Ленты"),
-    ("peaks", "Пики"),
-    ("blocks", "Кирпичи"),
-)
-_EQ_EDGES = (("bottom", "Низ"), ("top", "Верх"), ("left", "Лево"), ("right", "Право"))
+_PILL_STYLE_KEYS = ("glass", "neon", "minimal", "oled", "aurora", "outline", "custom")
+_EQ_STYLE_KEYS = ("bars", "wave", "capsules", "dots", "mirror", "line", "led", "ribbon", "peaks", "blocks")
+_EQ_EDGE_KEYS = ("bottom", "top", "left", "right")
+
+
+def _pill_style_label(key: str) -> str:
+    return tr(f"ps_{key}") if key in (*_PILL_STYLE_KEYS, "paper", "kraft", "frost", "crt") else tr("ps_glass")
+
+
+def _eq_style_label(key: str) -> str:
+    return tr(f"eq_{key}") if key in _EQ_STYLE_KEYS else tr("eq_wave")
+
+
+def _eq_edge_label(key: str) -> str:
+    return tr(f"edge_{key}") if key in _EQ_EDGE_KEYS else tr("edge_bottom")
+
+
+def _pill_styles() -> tuple[tuple[str, str], ...]:
+    return tuple((k, _pill_style_label(k)) for k in _PILL_STYLE_KEYS)
+
+
+def _eq_styles() -> tuple[tuple[str, str], ...]:
+    return tuple((k, _eq_style_label(k)) for k in _EQ_STYLE_KEYS)
+
+
+def _eq_edges() -> tuple[tuple[str, str], ...]:
+    return tuple((k, _eq_edge_label(k)) for k in _EQ_EDGE_KEYS)
 
 _PILL_RESET_KEYS = (
     "pill_x", "pill_y", "pill_scale", "pill_max_width",
@@ -209,9 +208,9 @@ class LayoutEditor(Gtk.Window):
         presets = self._get_presets(target)
         used = {str(p.get("name", "")) for p in presets if isinstance(p, dict)}
         num = 1
-        while f"Вариант {num}" in used:
+        while tr("preset_name", n=num) in used:
             num += 1
-        name = f"Вариант {num}"
+        name = tr("preset_name", n=num)
         if target == "pill":
             op, rad, sc, mw = active_pill_geom()
             entry = {
@@ -290,7 +289,7 @@ class LayoutEditor(Gtk.Window):
     def _target_panel_height(self) -> float:
         target = self._inspector_target or "pill"
         if self._gallery_open:
-            items = _PILL_STYLES if target == "pill" else _EQ_STYLES
+            items = _PILL_STYLE_KEYS if target == "pill" else _EQ_STYLE_KEYS
             b_rows = (len(items) + 1) // 2
             presets = self._get_presets(target)
             p_rows = (len(presets) + 1) // 2
@@ -1032,7 +1031,7 @@ class LayoutEditor(Gtk.Window):
                     _rounded_rect(cr, wx0 + bi * 4.2 * sc, ry + (rh - bh) * 0.5, 2.4 * sc, bh, 1.2 * sc)
                     cr.set_source_rgba(ar, ag, ab, 0.90 * oa)
                     cr.fill()
-            preview_txt = self.parent.lyrics_bar.cur_line or "Пример строки текста"
+            preview_txt = self.parent.lyrics_bar.cur_line or tr("sample_line")
             if p_st == "custom":
                 _, p_fg, _ = custom_pill_colors()
             else:
@@ -1070,7 +1069,7 @@ class LayoutEditor(Gtk.Window):
                     _rounded_rect(cr, hx, hy, hw, hh, 3.5)
                     cr.set_source_rgba(*handle_col)
                     cr.fill()
-                edge_lbl = dict(_EQ_EDGES).get(edge, "Низ").lower()
+                edge_lbl = _eq_edge_label(edge).lower()
                 pct = int(round(clamp(float(APP_SETTINGS.get(self._eq_key("eq_width_pct"), 1.0)), 0.2, 1.0) * 100))
                 self._draw_badge(cr, f"EQ · {int(round(rw))}×{int(round(rh))} ({pct}%) · {edge_lbl}", bx, by, accent, oa)
             else:
@@ -1090,7 +1089,7 @@ class LayoutEditor(Gtk.Window):
                 sc_pct = int(round(clamp(sc_b, 0.7, 1.55) * 100))
                 max_w = int(round(mw_b))
                 arrow = "↑" if ry >= self.mon_h * 0.5 else "↓"
-                self._draw_badge(cr, f"Пилюля {arrow} · {max_w} px · {sc_pct}%", rx + rw * 0.5, (ry + rh + 22.0) if (ry + rh + 44.0 < self.mon_h) else (ry - 22.0), accent, oa)
+                self._draw_badge(cr, f"{tr('pill')} {arrow} · {max_w} px · {sc_pct}%", rx + rw * 0.5, (ry + rh + 22.0) if (ry + rh + 44.0 < self.mon_h) else (ry - 22.0), accent, oa)
 
     def _draw_chip(self, cr, x: float, y: float, w: float, h: float, label: str, active: bool, kind: str, payload, accent, alpha: float, is_accent: bool = False, store: list | None = None, font=None) -> None:
         ar, ag, ab = accent
@@ -1212,15 +1211,15 @@ class LayoutEditor(Gtk.Window):
 
         if target == "pill":
             cur = APP_SETTINGS.get("pill_style", "glass")
-            label = _ALL_PILL_STYLE_NAMES.get(cur, "Стекло")
+            label = _pill_style_label(cur)
             self._draw_styled_pill_surface(cr, x0 + 10.0, y + 9.0, 54.0, 22.0, 7.0, cur, 0.85, accent, alpha, mini=True)
         else:
             cur = self._eq_style()
-            label = dict(_EQ_STYLES).get(cur, "Волна")
+            label = _eq_style_label(cur)
             self._draw_mini_eq_preview(cr, x0 + 10.0, y + 7.0, 54.0, 26.0, cur, accent, alpha)
 
-        self._draw_text(cr, f"Стиль · {label}", x0 + 76.0, y + 20.0, 0.94 * alpha, self._font_sm, align="left")
-        self._draw_text(cr, "Выбрать ▸", x0 + inner_w - 12.0, y + 20.0, (0.64 + 0.30 * hov_a) * alpha, self._font_sm, color=accent, align="right")
+        self._draw_text(cr, tr("style_row", label=label), x0 + 76.0, y + 20.0, 0.94 * alpha, self._font_sm, align="left")
+        self._draw_text(cr, tr("pick"), x0 + inner_w - 12.0, y + 20.0, (0.64 + 0.30 * hov_a) * alpha, self._font_sm, color=accent, align="right")
         self._ui_hitboxes.append(("open_gallery", (x0, y, inner_w, 40.0), "open"))
 
     def _draw_toolbar(self, cr, accent, oa: float) -> None:
@@ -1230,9 +1229,9 @@ class LayoutEditor(Gtk.Window):
         btns: list[tuple[str, str, float, object, bool, bool]] = []
         if self.n_monitors > 1:
             for mi in range(self.n_monitors):
-                btns.append(("monitor", f"Мон {mi + 1}", 66.0, mi, self.monitor_idx == mi, False))
-        btns.append(("grid", "Сетка", 64.0, "grid", self._show_grid, False))
-        btns.append(("done", "Готово", 76.0, "done", False, True))
+                btns.append(("monitor", tr("mon_short", n=mi + 1), 66.0, mi, self.monitor_idx == mi, False))
+        btns.append(("grid", tr("grid"), 64.0, "grid", self._show_grid, False))
+        btns.append(("done", tr("btn_done"), 76.0, "done", False, True))
 
         bar_w = sum(w for _, _, w, _, _, _ in btns) + gap * (len(btns) - 1) + pad * 2
         bar_h = 40.0
@@ -1283,14 +1282,14 @@ class LayoutEditor(Gtk.Window):
         y = py + 14.0
 
         if self._gallery_open:
-            self._draw_chip(cr, x0, y, 78.0, 28.0, "← Назад", False, "back_gallery", "back", accent, pa)
-            title = "Стиль пилюли" if target == "pill" else "Стиль эквалайзера"
+            self._draw_chip(cr, x0, y, 78.0, 28.0, tr("back"), False, "back_gallery", "back", accent, pa)
+            title = tr("pill_style_title") if target == "pill" else tr("eq_style_title")
             self._draw_text(cr, title, x0 + 88.0, y + 14.0, 0.92 * pa, self._font_sm, align="left")
         else:
-            mon_suffix = f" · Мон {self.monitor_idx + 1}" if (target == "eq" and self.n_monitors > 1) else ""
-            title = "Пилюля" if target == "pill" else f"Эквалайзер{mon_suffix}"
+            mon_suffix = f" · {tr('mon_short', n=self.monitor_idx + 1)}" if (target == "eq" and self.n_monitors > 1) else ""
+            title = tr("pill") if target == "pill" else f"{tr('eq')}{mon_suffix}"
             self._draw_text(cr, title, x0, y + 14.0, 0.95 * pa, self._font, align="left")
-            self._draw_chip(cr, x0 + inner_w - 94.0, y, 58.0, 28.0, "Сброс", False, "reset_target", target, accent, pa)
+            self._draw_chip(cr, x0 + inner_w - 94.0, y, 58.0, 28.0, tr("btn_reset"), False, "reset_target", target, accent, pa)
         self._draw_chip(cr, x0 + inner_w - 30.0, y, 30.0, 28.0, "×", False, "close_panel", "close", accent, pa)
         y += 40.0
 
@@ -1309,46 +1308,46 @@ class LayoutEditor(Gtk.Window):
             if target == "pill":
                 max_pill_w = int(max(520, self.mon_w - 40))
                 for spec in (
-                    (self._pill_key("opacity"), "Прозрачность", 0.35, 1.0, 0.02, False, lambda v: f"{int(round(v * 100))}%"),
-                    (self._pill_key("radius"), "Радиус углов", 6, 22, 1, True, lambda v: f"{int(round(v))} px"),
-                    (self._pill_key("scale"), "Масштаб", 0.70, 1.55, 0.02, False, lambda v: f"{int(round(v * 100))}%"),
-                    (self._pill_key("width"), "Ширина", 360, max_pill_w, 10, True, lambda v: f"{int(round(v))} px"),
+                    (self._pill_key("opacity"), tr("opacity"), 0.35, 1.0, 0.02, False, lambda v: f"{int(round(v * 100))}%"),
+                    (self._pill_key("radius"), tr("radius"), 6, 22, 1, True, lambda v: f"{int(round(v))} px"),
+                    (self._pill_key("scale"), tr("scale"), 0.70, 1.55, 0.02, False, lambda v: f"{int(round(v * 100))}%"),
+                    (self._pill_key("width"), tr("width"), 360, max_pill_w, 10, True, lambda v: f"{int(round(v))} px"),
                 ):
                     self._draw_slider(cr, bx0, by, inner_w, *spec, accent, set_a)
                     by += 27.0
                 if APP_SETTINGS.get("pill_style", "glass") == "custom":
                     by += 4.0
                     for spec in (
-                        ("pill_custom_hue", "Цвет фона", 0.0, 1.0, 0.01, False, lambda v: f"{int(round(v * 360))}°"),
-                        ("pill_custom_luma", "Яркость фона", 0.02, 0.96, 0.01, False, lambda v: f"{int(round(v * 100))}%"),
-                        ("pill_custom_text", "Цвет текста", 0.06, 1.0, 0.02, False, lambda v: f"{int(round(v * 100))}%"),
+                        ("pill_custom_hue", tr("custom_hue"), 0.0, 1.0, 0.01, False, lambda v: f"{int(round(v * 360))}°"),
+                        ("pill_custom_luma", tr("custom_luma"), 0.02, 0.96, 0.01, False, lambda v: f"{int(round(v * 100))}%"),
+                        ("pill_custom_text", tr("custom_text"), 0.06, 1.0, 0.02, False, lambda v: f"{int(round(v * 100))}%"),
                     ):
                         self._draw_slider(cr, bx0, by, inner_w, *spec, accent, set_a)
                         by += 27.0
                 by += 8.0
                 tw = (inner_w - gap) * 0.5
-                self._draw_chip(cr, bx0, by, tw, 28.0, "Мини-волна", bool(APP_SETTINGS.get("show_mini_wave", True)), "toggle", "show_mini_wave", accent, set_a)
-                self._draw_chip(cr, bx0 + tw + gap, by, tw, 28.0, "Поверх окон", bool(APP_SETTINGS.get("lyrics_on_top", False)), "toggle", "lyrics_on_top", accent, set_a)
+                self._draw_chip(cr, bx0, by, tw, 28.0, tr("mini_wave"), bool(APP_SETTINGS.get("show_mini_wave", True)), "toggle", "show_mini_wave", accent, set_a)
+                self._draw_chip(cr, bx0 + tw + gap, by, tw, 28.0, tr("on_top"), bool(APP_SETTINGS.get("lyrics_on_top", False)), "toggle", "lyrics_on_top", accent, set_a)
             else:
-                self._draw_selector(cr, bx0, by, inner_w, _EQ_EDGES, self._eq_edge(), f"{self._eq_prefix}eq_edge_pos", "eq_edge", accent, set_a)
+                self._draw_selector(cr, bx0, by, inner_w, _eq_edges(), self._eq_edge(), f"{self._eq_prefix}eq_edge_pos", "eq_edge", accent, set_a)
                 by += 36.0
                 is_vert = self._eq_edge() in ("left", "right")
                 for spec in (
-                    (self._eq_key("eq_height"), "Толщина" if is_vert else "Высота", 60, 520, 10, True, lambda v: f"{int(round(v))} px"),
-                    (self._eq_key("eq_width_pct"), "Длина" if is_vert else "Ширина", 0.20, 1.0, 0.02, False, lambda v: f"{int(round(v * 100))}%"),
-                    ("eq_bars", "Полосы", 24, 72, 4, True, lambda v: f"{int(round(v))}"),
-                    ("eq_smooth", "Плавность", 0.08, 0.65, 0.02, False, lambda v: f"{v:.2f}"),
-                    ("eq_gap", "Промежуток", 0.10, 0.65, 0.03, False, lambda v: f"{int(round(v * 100))}%"),
+                    (self._eq_key("eq_height"), tr("thickness") if is_vert else tr("height"), 60, 520, 10, True, lambda v: f"{int(round(v))} px"),
+                    (self._eq_key("eq_width_pct"), tr("length") if is_vert else tr("width"), 0.20, 1.0, 0.02, False, lambda v: f"{int(round(v * 100))}%"),
+                    ("eq_bars", tr("bars"), 24, 72, 4, True, lambda v: f"{int(round(v))}"),
+                    ("eq_smooth", tr("smoothness"), 0.08, 0.65, 0.02, False, lambda v: f"{v:.2f}"),
+                    ("eq_gap", tr("gap"), 0.10, 0.65, 0.03, False, lambda v: f"{int(round(v * 100))}%"),
                 ):
                     self._draw_slider(cr, bx0, by, inner_w, *spec, accent, set_a)
                     by += 27.0
                 by += 8.0
-                show_lbl = f"Показывать на Мон {self.monitor_idx + 1}" if self.n_monitors > 1 else "Показывать EQ"
+                show_lbl = tr("show_on_mon", n=self.monitor_idx + 1) if self.n_monitors > 1 else tr("show_eq")
                 self._draw_chip(cr, bx0, by, inner_w, 28.0, show_lbl, bool(APP_SETTINGS.get(self._eq_show_key, True)), "toggle", self._eq_show_key, accent, set_a)
 
         if gal_a > 0.02:
             bx0 = x0 + (1.0 - self._gallery_anim) * 22.0
-            items = _PILL_STYLES if target == "pill" else _EQ_STYLES
+            items = _pill_styles() if target == "pill" else _eq_styles()
             cur_val = APP_SETTINGS.get("pill_style", "glass") if target == "pill" else self._eq_style()
             hit_kind = "pill_style" if target == "pill" else "eq_style"
             cols, cg = 2, 6.0
@@ -1379,16 +1378,16 @@ class LayoutEditor(Gtk.Window):
                 else:
                     self._draw_mini_eq_preview(cr, cx + 10.0, cy + 5.0, card_w - 20.0, 28.0, skey, accent, gal_a)
 
-                lbl_show = "Свой · Настроить ▸" if (target == "pill" and skey == "custom" and active) else slbl
+                lbl_show = tr("custom_configure") if (target == "pill" and skey == "custom" and active) else slbl
                 self._draw_text(cr, lbl_show, cx + card_w * 0.5, cy + ch - 10.0, (0.98 if active else 0.72 + 0.2 * hov_a) * gal_a, self._font_xs)
                 if self._gallery_anim > 0.45:
                     self._ui_hitboxes.append((hit_kind, (cx, cy, card_w, ch), skey))
 
             b_rows = (len(items) + 1) // 2
             py_sec = y + b_rows * ch + max(0, b_rows - 1) * cg + 12.0
-            self._draw_text(cr, "Мои варианты", bx0, py_sec + 10.0, 0.78 * gal_a, self._font_xs, align="left")
+            self._draw_text(cr, tr("my_presets"), bx0, py_sec + 10.0, 0.78 * gal_a, self._font_xs, align="left")
             if self._gallery_anim > 0.45:
-                self._draw_chip(cr, bx0, py_sec + 22.0, inner_w, 26.0, "+ Сохранить текущий", False, "save_preset", target, accent, gal_a, is_accent=True)
+                self._draw_chip(cr, bx0, py_sec + 22.0, inner_w, 26.0, tr("save_preset"), False, "save_preset", target, accent, gal_a, is_accent=True)
             presets = self._get_presets(target)
             py_cards = py_sec + 54.0
             for pi, p in enumerate(presets):
@@ -1415,7 +1414,7 @@ class LayoutEditor(Gtk.Window):
                 else:
                     self._draw_mini_eq_preview(cr, cx + 8.0, cy + 5.0, cw - 34.0, 28.0, str(p.get("style", "wave")), accent, gal_a)
 
-                self._draw_text(cr, str(p.get("name", f"Вариант {pi + 1}")), cx + cw * 0.5, cy + ch - 10.0, 0.88 * gal_a, self._font_xs)
+                self._draw_text(cr, str(p.get("name", tr("preset_name", n=pi + 1))), cx + cw * 0.5, cy + ch - 10.0, 0.88 * gal_a, self._font_xs)
                 dx_b, dy_b = cx + cw - 21.0, cy + 5.0
                 hov_d = self._hover_ctrl == f"del_preset:{(target, pi)}"
                 _rounded_rect(cr, dx_b, dy_b, 16.0, 16.0, 5.0)

@@ -43,6 +43,7 @@ from .config import (  # noqa: E402
     to_pastel,
 )
 from .ide_sync import broadcast_eq, broadcast_ide_prefs, has_ws_clients, sync_vscodium_doki_theme  # noqa: E402
+from .i18n import tr  # noqa: E402
 from .lyrics_fetcher import fetch_synced_lyrics
 from .lyrics_models import LyricsResult  # noqa: E402
 from .audio import AudioCapture
@@ -61,19 +62,20 @@ from .wallpaper import (
 
 
 def _format_source_label(source: str) -> str:
+    w = tr("src_word")
     return {
-        "spicy-word": "Spicy · пословно",
+        "spicy-word": f"Spicy · {w}",
         "spicy-line": "Spicy",
-        "betterlyrics-word": "BetterLyrics · пословно",
+        "betterlyrics-word": f"BetterLyrics · {w}",
         "betterlyrics-line": "BetterLyrics",
-        "lyricsplus-word": "LyricsPlus · пословно",
+        "lyricsplus-word": f"LyricsPlus · {w}",
         "lyricsplus-line": "LyricsPlus",
-        "lrclib-word": "LRCLIB · пословно",
+        "lrclib-word": f"LRCLIB · {w}",
         "lrclib-line": "LRCLIB",
-        "lrclib-scaled": "LRCLIB · темп",
+        "lrclib-scaled": f"LRCLIB · {tr('src_tempo')}",
         "spotify-line": "Spotify",
-        "lrclib-plain": "Без тайминга",
-        "spotify-plain": "Без тайминга",
+        "lrclib-plain": tr("src_plain"),
+        "spotify-plain": tr("src_plain"),
     }.get(source, "")
 
 
@@ -548,10 +550,10 @@ class CavaOverlay(Gtk.Window):
         self.apply_manual_wallpaper(os.path.join(WALLPAPER_DIR, chosen))
 
     def choose_wallpaper_file(self) -> None:
-        dlg = Gtk.FileChooserDialog(title="Выбрать обои", action=Gtk.FileChooserAction.OPEN)
+        dlg = Gtk.FileChooserDialog(title=tr("choose_wallpaper"), action=Gtk.FileChooserAction.OPEN)
         dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
         flt = Gtk.FileFilter()
-        flt.set_name("Изображения")
+        flt.set_name(tr("images"))
         for pat in ("*.png", "*.jpg", "*.jpeg", "*.webp", "*.PNG", "*.JPG", "*.JPEG", "*.WEBP"):
             flt.add_pattern(pat)
         dlg.add_filter(flt)
@@ -918,11 +920,13 @@ class CavaOverlay(Gtk.Window):
         energy = sum(self.smooth[:16]) / 16.0 if self.smooth else 0.0
         mini = [sum(self.smooth[i * 10 : (i + 1) * 10]) / 10.0 for i in range(5)] if self.smooth else [0.0] * 5
         src_label = _format_source_label(self.lyrics_result.source)
+        ms_u = tr("ms_unit")
         if self.track_sync_offset_ms:
-            src_label = f"{src_label} · {self.track_sync_offset_ms:+d}мс" if src_label else f"{self.track_sync_offset_ms:+d}мс"
+            src_label = f"{src_label} · {self.track_sync_offset_ms:+d}{ms_u}" if src_label else f"{self.track_sync_offset_ms:+d}{ms_u}"
         elif abs(self.auto_sync_offset) >= 0.04:
             auto_ms = int(round(self.auto_sync_offset * 1000.0))
-            src_label = f"{src_label} · авто {auto_ms:+d}мс" if src_label else f"авто {auto_ms:+d}мс"
+            auto_lbl = tr("src_auto")
+            src_label = f"{src_label} · {auto_lbl} {auto_ms:+d}{ms_u}" if src_label else f"{auto_lbl} {auto_ms:+d}{ms_u}"
 
         if self._layout_editor is not None:
             if self.spotify.playing and self.audio.read_latest():

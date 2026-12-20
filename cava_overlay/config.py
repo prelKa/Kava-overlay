@@ -81,6 +81,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "sec_eq_margin": 0,
     "sec_eq_style": "",
     "wp_enabled": True,
+    "language": "ru" if (os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or "").lower().startswith("ru") else "en",
     "codium_doki_sync": True,
     "ide_eq_enabled": True,
     "ide_eq_opacity": 0.22,

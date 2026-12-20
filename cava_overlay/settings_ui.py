@@ -8,6 +8,7 @@ import cairo
 from gi.repository import Gdk, GdkPixbuf, GLib, Pango
 
 from .config import APP_SETTINGS, DEFAULT_SETTINGS, WALLPAPER_DIR, ease_in_out_cubic
+from .i18n import get_lang, tr
 from .ide_sync import detect_ide_env
 
 
@@ -33,8 +34,8 @@ class SettingsPanel:
         b = self.bar
         r_c, g_c, b_c = b.accent_rgb
         tab_defs = (
-            ("lyrics", "Лирика"),
-            ("wp", "Обои"),
+            ("lyrics", tr("tab_lyrics")),
+            ("wp", tr("tab_wp")),
             ("ide", detect_ide_env()["label"]),
         )
         gap = 6.0
@@ -247,7 +248,7 @@ class SettingsPanel:
 
         tx0 = bx0 + btn_w + gap
         if not files:
-            b.renderer.draw_sub_text(cr, "Нет обоев в папке", tx0 + strip_w * 0.5, ty_cur + th_h * 0.5, strip_w, 0.55 * tab_alpha, b.meta_font_desc)
+            b.renderer.draw_sub_text(cr, tr("no_wallpapers"), tx0 + strip_w * 0.5, ty_cur + th_h * 0.5, strip_w, 0.55 * tab_alpha, b.meta_font_desc)
             return
 
         base_i = b._wp_scroll % len(files)
@@ -300,49 +301,56 @@ class SettingsPanel:
         b = self.bar
         ty_cur, is_interactive, bx0 = y, tab_alpha > 0.5, x0 + slide_x
         if tab_name == "wp":
-            modes = [("random", "Авто"), ("parallax", "Слайд"), ("parallax_up", "Вверх"), ("keynote_zoom", "Зум"), ("fade", "Фейд"), ("p3_wipe", "P3"), ("p5_cut", "P5")]
+            modes = [
+                ("random", tr("wp_random")),
+                ("parallax", tr("wp_parallax")),
+                ("parallax_up", tr("wp_parallax_up")),
+                ("keynote_zoom", tr("wp_keynote_zoom")),
+                ("fade", tr("wp_fade")),
+                ("p3_wipe", "P3"),
+                ("p5_cut", "P5"),
+            ]
             self._draw_selector(cr, bx0, ty_cur, inner_w, modes, APP_SETTINGS.get("wp_trans_mode", "random"), "wp_mode_pos", "wp_mode", 4.0, tab_alpha, is_interactive)
             ty_cur += 34.0
+            ms_u = tr("ms_unit")
             ty_cur = self._draw_sliders(
-                cr, bx0, ty_cur, inner_w, [("wp_trans_ms", "Длительность", 120, 2500, 40, True, lambda v: f"{int(round(v))} мс")], sa, tab_alpha, is_interactive
+                cr, bx0, ty_cur, inner_w, [("wp_trans_ms", tr("wp_duration"), 120, 2500, 40, True, lambda v: f"{int(round(v))} {ms_u}")], sa, tab_alpha, is_interactive
             )
             ty_cur += 4.0
             self._draw_wp_picker(cr, bx0, ty_cur, inner_w, tab_alpha, is_interactive)
             ty_cur += 44.0
-            self._draw_toggles(
-                cr,
-                bx0,
-                ty_cur + 4.0 + (1.0 - sa) * 16.0,
-                inner_w,
-                [("wp_enabled", "Смена обоев под трек")],
-                tab_alpha,
-                is_interactive,
+            row_y = ty_cur + 4.0 + (1.0 - sa) * 16.0
+            lang_w = 104.0
+            self._draw_toggles(cr, bx0, row_y, inner_w - lang_w - 8.0, [("wp_enabled", tr("wp_enabled"))], tab_alpha, is_interactive)
+            self._draw_selector(
+                cr, bx0 + inner_w - lang_w, row_y + 1.0, lang_w, [("ru", "RU"), ("en", "EN")], get_lang(), "lang_pos", "lang", 4.0, tab_alpha, is_interactive
             )
             return
         elif tab_name == "ide":
             sliders = [
-                ("ide_eq_opacity", "Прозрачность EQ", 0.05, 0.55, 0.02, False, lambda v: f"{int(round(v * 100))}%"),
-                ("ide_eq_height", "Высота EQ", 40, 220, 5, True, lambda v: f"{int(round(v))} px"),
-                ("ide_sticker_size", "Размер стикера", 100, 320, 10, True, lambda v: f"{int(round(v))} px"),
+                ("ide_eq_opacity", tr("ide_eq_opacity"), 0.05, 0.55, 0.02, False, lambda v: f"{int(round(v * 100))}%"),
+                ("ide_eq_height", tr("ide_eq_height"), 40, 220, 5, True, lambda v: f"{int(round(v))} px"),
+                ("ide_sticker_size", tr("ide_sticker_size"), 100, 320, 10, True, lambda v: f"{int(round(v))} px"),
             ]
             toggles = [
-                ("codium_doki_sync", f"Тема {detect_ide_env()['label']}"),
-                ("ide_eq_enabled", "Эквалайзер в IDE"),
-                ("ide_sticker_enabled", "Стикер"),
-                ("ide_wp_enabled", "Обои в IDE"),
+                ("codium_doki_sync", tr("ide_theme", label=detect_ide_env()["label"])),
+                ("ide_eq_enabled", tr("ide_eq")),
+                ("ide_sticker_enabled", tr("ide_sticker")),
+                ("ide_wp_enabled", tr("ide_wp")),
             ]
         else:
+            ms_u = tr("ms_unit")
             sliders = [
-                ("sync_offset_ms", "Синхронизация", -500, 500, 10, True, lambda v: f"{int(round(v)):+d} мс"),
-                ("progress_smooth", "Плавность", 0.05, 0.35, 0.01, False, lambda v: f"{v:.2f}"),
-                ("word_swell", "Пульс слов", 0.0, 0.14, 0.005, False, lambda v: f"+{v * 100:.1f}%"),
-                ("glow_intensity", "Свечение", 0.0, 2.0, 0.05, False, lambda v: f"{int(round(v * 100))}%"),
+                ("sync_offset_ms", tr("sync_offset"), -500, 500, 10, True, lambda v: f"{int(round(v)):+d} {ms_u}"),
+                ("progress_smooth", tr("smoothness"), 0.05, 0.35, 0.01, False, lambda v: f"{v:.2f}"),
+                ("word_swell", tr("word_swell"), 0.0, 0.14, 0.005, False, lambda v: f"+{v * 100:.1f}%"),
+                ("glow_intensity", tr("glow"), 0.0, 2.0, 0.05, False, lambda v: f"{int(round(v * 100))}%"),
             ]
             toggles = [
-                ("show_embers", "Точки"),
-                ("lyrics_on_top", "Поверх окон"),
+                ("show_embers", tr("show_dots")),
+                ("lyrics_on_top", tr("on_top")),
                 ("use_lyricsplus", "Word-sync"),
-                ("word_fallback_sweep", "Псевдо-караоке"),
+                ("word_fallback_sweep", tr("pseudo_karaoke")),
             ]
 
         ty_cur = self._draw_sliders(cr, bx0, ty_cur, inner_w, sliders, sa, tab_alpha, is_interactive)
@@ -403,10 +411,10 @@ class SettingsPanel:
 
         y += 4.0 * 28.0 + 32.0 + 10.0 + 38.0
         btns = (
-            ("reset", "Сброс"),
-            ("reload", "Обновить"),
-            ("layout_edit", "Макет"),
-            ("close_settings", "Готово"),
+            ("reset", tr("btn_reset")),
+            ("reload", tr("btn_reload")),
+            ("layout_edit", tr("btn_layout")),
+            ("close_settings", tr("btn_done")),
         )
         gap = 6.0
         aw = (inner_w - gap * (len(btns) - 1)) / len(btns)
