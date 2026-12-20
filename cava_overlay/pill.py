@@ -215,6 +215,11 @@ class LyricsBar(Gtk.Window):
         if event.detail != Gdk.NotifyType.INFERIOR:
             self._pointer_over = False
             self._last_interact_t = time.monotonic()
+            if not (event.state & Gdk.ModifierType.BUTTON1_MASK):
+                self._jelly_dragging = False
+                self._drag_slider = None
+                self._drag_kind = None
+                self.mark_dirty()
         return False
 
     def _to_pill_coords(self, x: float, y: float) -> tuple[float, float]:
@@ -353,6 +358,12 @@ class LyricsBar(Gtk.Window):
         self._pointer_over = True
         self._last_interact_t = time.monotonic()
         ex, ey = self._to_pill_coords(event.x, event.y)
+        if not (event.state & Gdk.ModifierType.BUTTON1_MASK):
+            if self._jelly_dragging or self._drag_slider is not None or self._drag_kind is not None:
+                self._jelly_dragging = False
+                self._drag_slider = None
+                self._drag_kind = None
+                self.mark_dirty()
         if self._jelly_dragging:
             dx = event.x - self._jelly_start[0]
             dy = event.y - self._jelly_start[1]
@@ -500,6 +511,8 @@ class LyricsBar(Gtk.Window):
                         elif kind == "layout_edit" and self.parent_overlay is not None:
                             self.settings_mode = False
                             self.expanded = False
+                            self._jelly_dragging = False
+                            self._jelly_x = self._jelly_y = self._jelly_vx = self._jelly_vy = 0.0
                             self.mark_dirty()
                             if payload == "themes":
                                 self.parent_overlay.open_layout_editor(initial_panel="themes")

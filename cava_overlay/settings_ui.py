@@ -348,7 +348,7 @@ class SettingsPanel:
             ty_cur += 34.0
 
             row_y = ty_cur + 2.0 + (1.0 - sa) * 16.0
-            self._draw_toggles(cr, bx0, row_y, inner_w, [("show_lyrics_pill", tr("show_pill")), ("show_bottom_cava", tr("eq"))], tab_alpha, is_interactive)
+            self._draw_toggles(cr, bx0, row_y, inner_w, [("show_mini_wave", tr("mini_wave")), ("show_bottom_cava", tr("eq"))], tab_alpha, is_interactive)
             t2 = [("show_secondary_cava", tr("show_sec_eq")), ("lyrics_on_top", tr("on_top"))] if b.has_secondary_mon else [("lyrics_on_top", tr("on_top"))]
             self._draw_toggles(cr, bx0, row_y + 30.0, inner_w, t2, tab_alpha, is_interactive)
             return
