@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import colorsys
+import json
 import math
+import os
 import time
 
 import cairo
@@ -10,6 +12,19 @@ from gi.repository import Gdk, Gtk, GtkLayerShell, Pango, PangoCairo
 from .config import APP_SETTINGS, DEFAULT_SETTINGS, EQ_HEIGHT, active_pill_geom, clamp, custom_pill_colors, ease_in_out_cubic, save_settings
 from .equalizer import draw_equalizer_bars
 from .i18n import tr
+from .themes import (
+    THEME_FORMAT,
+    ThemeHistory,
+    apply_theme_values,
+    delete_theme,
+    export_theme_file,
+    import_theme_file,
+    list_themes,
+    parse_theme_payload,
+    rename_theme,
+    save_theme,
+    snapshot_current_theme,
+)
 
 
 _PILL_STYLE_PRESETS = {
@@ -55,10 +70,13 @@ _PILL_RESET_KEYS = (
     "pill_style", "pill_opacity", "pill_radius", "show_mini_wave",
     "pill_custom_hue", "pill_custom_luma", "pill_custom_text",
     "pill_custom_opacity", "pill_custom_radius", "pill_custom_scale", "pill_custom_width",
+    "pill_border_width", "pill_border_alpha", "pill_border_mode", "pill_border_hue",
+    "font_family", "font_size",
 )
 _EQ_RESET_KEYS = (
     "eq_height", "eq_width_pct", "eq_x", "eq_edge", "eq_margin",
     "eq_style", "eq_bars", "eq_smooth", "eq_gap", "show_bottom_cava",
+    "eq_color_mode", "eq_custom_hue", "eq_alpha",
 )
 _SEC_EQ_RESET_KEYS = (
     "sec_eq_height", "sec_eq_width_pct", "sec_eq_x", "sec_eq_edge",
@@ -98,7 +116,24 @@ class LayoutEditor(Gtk.Window):
         self._inspector_target: str | None = None
         self._inspector_open = False
         self._gallery_open = False
+        self._pill_tab = "look"
         self._closing = False
+        self._history = ThemeHistory(limit=40)
+        self._before_snap = snapshot_current_theme()
+        self._compare_before = False
+        self._after_snap: dict | None = None
+        self._theme_status = ""
+        self._theme_status_until = 0.0
+        self._themes_cache: list[dict] = list_themes()
+        self._subview: str | None = None
+        self._font_families: list[str] = []
+        self._font_search = ""
+        self._font_scroll = 0
+        self._import_files: list[tuple[str, str]] = []
+        self._import_scroll = 0
+        self._input_text = ""
+        self._input_mode = "save"
+        self._input_target_path = ""
 
         self._open_anim = 0.0
         self._panel_anim = 0.0
@@ -161,12 +196,14 @@ class LayoutEditor(Gtk.Window):
             Gdk.EventMask.BUTTON_PRESS_MASK
             | Gdk.EventMask.BUTTON_RELEASE_MASK
             | Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.SCROLL_MASK
             | Gdk.EventMask.KEY_PRESS_MASK
         )
         self.connect("draw", self.on_draw)
         self.connect("button-press-event", self.on_press)
         self.connect("button-release-event", self.on_release)
         self.connect("motion-notify-event", self.on_motion)
+        self.connect("scroll-event", self.on_scroll)
         self.connect("key-press-event", self.on_key)
 
     def _pill_key(self, kind: str) -> str:
@@ -197,6 +234,140 @@ class LayoutEditor(Gtk.Window):
         cur = self._anim_vals.get(key, (target, target))[0]
         self._anim_vals[key] = (cur, target)
         return cur
+
+    def _set_status(self, msg: str) -> None:
+        self._theme_status = msg
+        self._theme_status_until = time.monotonic() + 2.6
+
+    def _record_undo(self) -> None:
+        if self._compare_before:
+            self._compare_before = False
+            self._after_snap = None
+        self._history.push(snapshot_current_theme())
+
+    def _do_undo(self) -> None:
+        prev = self._history.undo(snapshot_current_theme())
+        if prev is None:
+            return
+        apply_theme_values(prev, persist=True)
+        self._style_flash = 0.75
+        self._style_flash_target = self._inspector_target if self._inspector_target in ("pill", "eq") else "pill"
+
+    def _do_redo(self) -> None:
+        nxt = self._history.redo(snapshot_current_theme())
+        if nxt is None:
+            return
+        apply_theme_values(nxt, persist=True)
+        self._style_flash = 0.75
+        self._style_flash_target = self._inspector_target if self._inspector_target in ("pill", "eq") else "pill"
+
+    def _toggle_compare(self) -> None:
+        if not self._compare_before:
+            self._after_snap = snapshot_current_theme()
+            apply_theme_values(self._before_snap, persist=False)
+            self._compare_before = True
+        else:
+            if self._after_snap is not None:
+                apply_theme_values(self._after_snap, persist=True)
+            self._after_snap = None
+            self._compare_before = False
+
+    def _load_font_families(self) -> list[str]:
+        if not self._font_families:
+            fmap = PangoCairo.font_map_get_default()
+            names = {f.get_name() for f in fmap.list_families() if f.get_name()}
+            self._font_families = sorted(names, key=str.lower)
+        return self._font_families
+
+    def _filtered_fonts(self) -> list[str]:
+        fams = self._load_font_families()
+        q = self._font_search.strip().lower()
+        return [f for f in fams if q in f.lower()] if q else fams
+
+    def _open_font_picker(self) -> None:
+        self._load_font_families()
+        self._font_search = ""
+        self._font_scroll = 0
+        self._subview = "fonts"
+
+    def _scan_import_files(self) -> list[tuple[str, str]]:
+        seen: set[str] = set()
+        out: list[tuple[str, str]] = []
+        for d in (
+            os.path.expanduser("~/Загрузки"),
+            os.path.expanduser("~/Downloads"),
+            os.path.expanduser("~/.config/cava-overlay/themes"),
+        ):
+            if not os.path.isdir(d):
+                continue
+            try:
+                fnames = sorted(os.listdir(d))
+            except OSError:
+                continue
+            for fn in fnames:
+                low = fn.lower()
+                if not low.endswith(".json"):
+                    continue
+                full = os.path.join(d, fn)
+                if full in seen or not os.path.isfile(full):
+                    continue
+                try:
+                    with open(full, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    if not isinstance(data, dict):
+                        continue
+                    is_kava_ext = low.endswith(".kava.json")
+                    if data.get("format") != THEME_FORMAT and not is_kava_ext:
+                        continue
+                    tname, _vals = parse_theme_payload(data)
+                except Exception:
+                    continue
+                seen.add(full)
+                out.append((tname, full))
+        return out
+
+    def _downloads_dir(self) -> str:
+        for d in (os.path.expanduser("~/Загрузки"), os.path.expanduser("~/Downloads")):
+            if os.path.isdir(d):
+                return d
+        return os.path.expanduser("~")
+
+    def _open_name_input(self, mode: str, initial: str, target_path: str = "") -> None:
+        self._input_mode = mode
+        self._input_text = initial
+        self._input_target_path = target_path
+        self._subview = "name_input"
+
+    def _commit_name_input(self) -> None:
+        name = self._input_text.strip()
+        if not name:
+            self._subview = None
+            return
+        if self._input_mode == "rename" and self._input_target_path:
+            rename_theme(self._input_target_path, name)
+        else:
+            save_theme(name, snapshot_current_theme())
+        self._themes_cache = list_themes()
+        self._set_status(tr("theme_saved"))
+        self._subview = None
+
+    def _theme_save_new(self) -> None:
+        self._open_name_input("save", f"My theme {len(self._themes_cache) + 1}")
+
+    def _theme_export(self, name: str, values: dict | None = None) -> None:
+        try:
+            dest_dir = self._downloads_dir()
+            safe = "".join(c if (c.isalnum() or c in "-_ ") else "-" for c in name).strip().replace(" ", "-") or "theme"
+            dest = os.path.join(dest_dir, f"{safe}.kava.json")
+            out = export_theme_file(dest, name, values)
+            self._set_status(f"{tr('theme_exported')}: {os.path.basename(out)}")
+        except Exception:
+            self._set_status(tr("theme_error"))
+
+    def _theme_import(self) -> None:
+        self._import_files = self._scan_import_files()
+        self._import_scroll = 0
+        self._subview = "import"
 
     def _get_presets(self, target: str) -> list[dict]:
         key = "pill_presets" if target == "pill" else "eq_presets"
@@ -288,6 +459,17 @@ class LayoutEditor(Gtk.Window):
 
     def _target_panel_height(self) -> float:
         target = self._inspector_target or "pill"
+        if self._subview == "fonts":
+            return 14.0 + 28.0 + 12.0 + 30.0 + 8.0 + 8 * 28.0 + 14.0
+        if self._subview == "import":
+            rows = max(1, min(8, len(self._import_files)))
+            return 14.0 + 28.0 + 12.0 + rows * 32.0 + 14.0
+        if self._subview == "name_input":
+            return 14.0 + 28.0 + 12.0 + 38.0 + 12.0 + 30.0 + 14.0
+        if target == "themes":
+            n_t = len(self._themes_cache)
+            rows_h = max(36.0, min(6, max(1, n_t)) * 34.0)
+            return 14.0 + 28.0 + 12.0 + 30.0 + 8.0 + rows_h + 10.0 + 30.0 + 16.0
         if self._gallery_open:
             items = _PILL_STYLE_KEYS if target == "pill" else _EQ_STYLE_KEYS
             b_rows = (len(items) + 1) // 2
@@ -296,9 +478,15 @@ class LayoutEditor(Gtk.Window):
             p_block = 24.0 + 30.0 + (p_rows * (54.0 + 6.0) if p_rows else 0.0)
             return 14.0 + 28.0 + 12.0 + b_rows * 54.0 + max(0, b_rows - 1) * 6.0 + 12.0 + p_block + 12.0
         if target == "pill":
+            if self._pill_tab == "font":
+                return 14.0 + 28.0 + 12.0 + 30.0 + 8.0 + 34.0 + 4 * 27.0 + 8.0 + 28.0 + 14.0
+            if self._pill_tab == "sync":
+                return 14.0 + 28.0 + 12.0 + 30.0 + 8.0 + 2 * 27.0 + 10.0 + 28.0 + 14.0
             extra = (3 * 27.0 + 4.0) if APP_SETTINGS.get("pill_style", "glass") == "custom" else 0.0
-            return 14.0 + 28.0 + 12.0 + 40.0 + 10.0 + 4 * 27.0 + extra + 8.0 + 28.0 + 14.0
-        return 14.0 + 28.0 + 12.0 + 40.0 + 10.0 + 26.0 + 10.0 + 5 * 27.0 + 8.0 + 28.0 + 14.0
+            border_extra = (27.0 if APP_SETTINGS.get("pill_border_mode", "auto") == "custom" else 0.0) + 27.0 * 2 + 30.0
+            return 14.0 + 28.0 + 12.0 + 30.0 + 8.0 + 40.0 + 10.0 + 4 * 27.0 + extra + 4.0 + border_extra + 8.0 + 28.0 + 14.0
+        eq_color_extra = 27.0 if APP_SETTINGS.get("eq_color_mode", "cover") == "custom" else 0.0
+        return 14.0 + 28.0 + 12.0 + 40.0 + 10.0 + 26.0 + 10.0 + 6 * 27.0 + 30.0 + eq_color_extra + 8.0 + 28.0 + 14.0
 
     def step_animation(self, now: float | None = None) -> bool:
         t = time.monotonic() if now is None else now
@@ -494,9 +682,84 @@ class LayoutEditor(Gtk.Window):
         self._style_flash_target = target
         self.queue_draw()
 
+    def on_scroll(self, _widget, event) -> bool:
+        if not self._inspector_open:
+            return False
+        delta = 1 if event.direction == Gdk.ScrollDirection.DOWN else (-1 if event.direction == Gdk.ScrollDirection.UP else 0)
+        if event.direction == Gdk.ScrollDirection.SMOOTH:
+            ok, _dx, dy = event.get_scroll_deltas()
+            if ok and abs(dy) > 0.05:
+                delta = 1 if dy > 0 else -1
+        if delta == 0:
+            return False
+        if self._subview == "fonts":
+            max_sc = max(0, len(self._filtered_fonts()) - 8)
+            self._font_scroll = int(clamp(self._font_scroll + delta * 2, 0, max_sc))
+            self.queue_draw()
+            return True
+        if self._subview == "import":
+            max_sc = max(0, len(self._import_files) - 8)
+            self._import_scroll = int(clamp(self._import_scroll + delta, 0, max_sc))
+            self.queue_draw()
+            return True
+        return False
+
     def on_key(self, _widget, event) -> bool:
+        if self._subview == "name_input":
+            if event.keyval == Gdk.KEY_Escape:
+                self._subview = None
+                self.queue_draw()
+                return True
+            if event.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+                self._commit_name_input()
+                self.queue_draw()
+                return True
+            if event.keyval == Gdk.KEY_BackSpace:
+                self._input_text = self._input_text[:-1]
+                self.queue_draw()
+                return True
+            uni = Gdk.keyval_to_unicode(event.keyval)
+            if uni >= 32 and len(self._input_text) < 40:
+                self._input_text += chr(uni)
+                self.queue_draw()
+                return True
+            return True
+
+        if self._subview == "fonts":
+            if event.keyval == Gdk.KEY_Escape:
+                self._subview = None
+                self.queue_draw()
+                return True
+            if event.keyval == Gdk.KEY_BackSpace:
+                self._font_search = self._font_search[:-1]
+                self._font_scroll = 0
+                self.queue_draw()
+                return True
+            uni = Gdk.keyval_to_unicode(event.keyval)
+            if uni >= 32 and len(self._font_search) < 32 and not (event.state & Gdk.ModifierType.CONTROL_MASK):
+                self._font_search += chr(uni)
+                self._font_scroll = 0
+                self.queue_draw()
+                return True
+
+        ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
+        shift = bool(event.state & Gdk.ModifierType.SHIFT_MASK)
+        if ctrl and event.keyval in (Gdk.KEY_z, Gdk.KEY_Z):
+            if shift:
+                self._do_redo()
+            else:
+                self._do_undo()
+            self.queue_draw()
+            return True
+        if ctrl and event.keyval in (Gdk.KEY_y, Gdk.KEY_Y):
+            self._do_redo()
+            self.queue_draw()
+            return True
         if event.keyval == Gdk.KEY_Escape:
-            if self._gallery_open:
+            if self._subview is not None:
+                self._subview = None
+                self.queue_draw()
+            elif self._gallery_open:
                 self._gallery_open = False
                 self.queue_draw()
             elif self._inspector_open:
@@ -537,6 +800,24 @@ class LayoutEditor(Gtk.Window):
                 if kind == "monitor":
                     save_settings(APP_SETTINGS, immediate=True)
                     self.parent.switch_layout_editor_monitor(int(payload))
+                elif kind == "themes":
+                    if self._inspector_open and self._inspector_target == "themes":
+                        self._inspector_open = False
+                    else:
+                        self._themes_cache = list_themes()
+                        self._inspector_target = "themes"
+                        self._gallery_open = False
+                        self._subview = None
+                        self._inspector_open = True
+                        self._panel_target_xy = [(self.mon_w - self.PANEL_W) * 0.5, 66.0]
+                        if self._panel_xy is None:
+                            self._panel_xy = list(self._panel_target_xy)
+                elif kind == "undo":
+                    self._do_undo()
+                elif kind == "redo":
+                    self._do_redo()
+                elif kind == "compare":
+                    self._toggle_compare()
                 elif kind == "grid":
                     self._show_grid = not self._show_grid
                 elif kind == "done":
@@ -548,17 +829,103 @@ class LayoutEditor(Gtk.Window):
             for kind, (bx, by, bw, bh), payload in self._ui_hitboxes:
                 if bx <= ex <= bx + bw and by <= ey <= by + bh:
                     if kind == "slider":
+                        self._record_undo()
                         self._drag_slider = payload
                         self._apply_slider_x(payload, ex)
                     elif kind == "close_panel":
+                        self._subview = None
                         self._inspector_open = False
+                    elif kind == "subview_back":
+                        self._subview = None
+                    elif kind == "font_pick_item":
+                        self._record_undo()
+                        APP_SETTINGS["font_family"] = str(payload)
+                        save_settings(APP_SETTINGS, immediate=True)
+                        self._style_flash = 0.85
+                        self._style_flash_target = "pill"
+                        self._subview = None
+                    elif kind == "import_pick_item":
+                        try:
+                            imported = import_theme_file(str(payload))
+                            self._record_undo()
+                            apply_theme_values(imported["settings"], persist=True)
+                            self._themes_cache = list_themes()
+                            self._set_status(tr("theme_imported"))
+                            self._style_flash = 1.0
+                            self._style_flash_target = "pill"
+                        except Exception:
+                            self._set_status(tr("theme_error"))
+                        self._subview = None
+                    elif kind == "input_ok":
+                        self._commit_name_input()
+                    elif kind == "input_cancel":
+                        self._subview = None
                     elif kind == "open_gallery":
                         self._gallery_open = not self._gallery_open
                     elif kind == "back_gallery":
                         self._gallery_open = False
+                    elif kind == "pill_tab":
+                        self._pill_tab = str(payload)
+                    elif kind == "border_mode":
+                        self._record_undo()
+                        APP_SETTINGS["pill_border_mode"] = str(payload)
+                        save_settings(APP_SETTINGS, immediate=True)
+                        self._style_flash = 0.7
+                        self._style_flash_target = "pill"
+                    elif kind == "eq_color_mode":
+                        self._record_undo()
+                        APP_SETTINGS["eq_color_mode"] = str(payload)
+                        save_settings(APP_SETTINGS, immediate=True)
+                        self._style_flash = 0.7
+                        self._style_flash_target = "eq"
+                    elif kind == "pick_font":
+                        self._open_font_picker()
+                    elif kind == "reset_font":
+                        self._record_undo()
+                        APP_SETTINGS["font_family"] = ""
+                        APP_SETTINGS["font_size"] = 0
+                        save_settings(APP_SETTINGS, immediate=True)
+                        self._style_flash = 0.7
+                        self._style_flash_target = "pill"
+                    elif kind == "theme_save_new":
+                        self._theme_save_new()
+                    elif kind == "theme_import":
+                        self._theme_import()
+                    elif kind == "theme_export":
+                        t = self._themes_cache[int(payload)] if isinstance(payload, int) and 0 <= payload < len(self._themes_cache) else None
+                        if t is not None:
+                            self._theme_export(t["name"], t["settings"])
+                        else:
+                            self._theme_export("my-theme", snapshot_current_theme())
+                    elif kind == "theme_apply":
+                        idx = int(payload)
+                        if 0 <= idx < len(self._themes_cache):
+                            self._record_undo()
+                            apply_theme_values(self._themes_cache[idx]["settings"], persist=True)
+                            self._style_flash = 1.0
+                            self._style_flash_target = "pill"
+                    elif kind == "theme_update":
+                        idx = int(payload)
+                        if 0 <= idx < len(self._themes_cache):
+                            t = self._themes_cache[idx]
+                            save_theme(t["name"], snapshot_current_theme(), overwrite_path=t["path"])
+                            self._themes_cache = list_themes()
+                            self._set_status(tr("theme_saved"))
+                    elif kind == "theme_rename":
+                        idx = int(payload)
+                        if 0 <= idx < len(self._themes_cache):
+                            t = self._themes_cache[idx]
+                            self._open_name_input("rename", t["name"], t["path"])
+                    elif kind == "theme_delete":
+                        idx = int(payload)
+                        if 0 <= idx < len(self._themes_cache):
+                            delete_theme(self._themes_cache[idx]["path"])
+                            self._themes_cache = list_themes()
                     elif kind == "reset_target":
+                        self._record_undo()
                         self._reset_target(str(payload))
                     elif kind == "eq_edge":
+                        self._record_undo()
                         APP_SETTINGS[self._eq_key("eq_edge")] = str(payload)
                         APP_SETTINGS[self._eq_key("eq_margin")] = 0
                         APP_SETTINGS[self._eq_key("eq_x")] = 0.5
@@ -566,9 +933,13 @@ class LayoutEditor(Gtk.Window):
                         self._style_flash = 0.85
                         self._style_flash_target = "eq"
                     elif kind == "pill_style":
+                        self._record_undo()
                         APP_SETTINGS["pill_style"] = payload
                         if payload != "custom" and payload in _PILL_STYLE_PRESETS:
                             APP_SETTINGS["pill_opacity"], APP_SETTINGS["pill_radius"], APP_SETTINGS["glow_intensity"] = _PILL_STYLE_PRESETS[payload]
+                            APP_SETTINGS["pill_border_width"] = 0.0
+                            APP_SETTINGS["pill_border_alpha"] = 1.0
+                            APP_SETTINGS["pill_border_mode"] = "auto"
                         else:
                             self._gallery_open = False
                         save_settings(APP_SETTINGS, immediate=True)
@@ -578,16 +949,19 @@ class LayoutEditor(Gtk.Window):
                         self._save_preset(str(payload))
                     elif kind == "apply_preset":
                         t, idx = payload
+                        self._record_undo()
                         self._apply_preset(str(t), int(idx))
                     elif kind == "del_preset":
                         t, idx = payload
                         self._delete_preset(str(t), int(idx))
                     elif kind == "eq_style":
+                        self._record_undo()
                         APP_SETTINGS[self._eq_key("eq_style")] = payload
                         save_settings(APP_SETTINGS, immediate=True)
                         self._style_flash = 1.0
                         self._style_flash_target = "eq"
                     elif kind == "toggle":
+                        self._record_undo()
                         APP_SETTINGS[payload] = not bool(APP_SETTINGS.get(payload, True))
                         save_settings(APP_SETTINGS, immediate=True)
                         self._style_flash = 0.65
@@ -922,7 +1296,23 @@ class LayoutEditor(Gtk.Window):
             cr.paint()
             cr.restore()
 
-        if p_style == "neon":
+        b_w_ovr = float(APP_SETTINGS.get("pill_border_width", 0.0) or 0.0) if not mini else 0.0
+        b_alpha_ovr = clamp(float(APP_SETTINGS.get("pill_border_alpha", 1.0)), 0.0, 1.0) if not mini else 1.0
+        b_mode_ovr = str(APP_SETTINGS.get("pill_border_mode", "auto")) if not mini else "auto"
+        if b_w_ovr > 0.01 or b_mode_ovr == "custom" or b_alpha_ovr < 0.999:
+            b_lw = b_w_ovr if b_w_ovr > 0.01 else 1.6
+            if b_mode_ovr == "custom":
+                bh = clamp(float(APP_SETTINGS.get("pill_border_hue", 0.58)), 0.0, 1.0)
+                br, bg_c, bb = colorsys.hls_to_rgb(bh, 0.70, 0.78)
+                cr.set_source_rgba(br, bg_c, bb, 0.92 * b_alpha_ovr * oa)
+            else:
+                edge = cairo.LinearGradient(rx, ry, rx + rw, ry + rh)
+                edge.add_color_stop_rgba(0.0, min(1.0, s0[0] + 0.18), min(1.0, s0[1] + 0.18), min(1.0, s0[2] + 0.18), 0.92 * b_alpha_ovr * oa)
+                edge.add_color_stop_rgba(1.0, min(1.0, s2[0] + 0.18), min(1.0, s2[1] + 0.18), min(1.0, s2[2] + 0.18), 0.92 * b_alpha_ovr * oa)
+                cr.set_source(edge)
+            cr.set_line_width(b_lw)
+            cr.stroke()
+        elif p_style == "neon":
             cr.save()
             cr.clip_preserve()
             edge_in = cairo.LinearGradient(rx, ry, rx + rw, ry + rh)
@@ -1036,7 +1426,10 @@ class LayoutEditor(Gtk.Window):
                 _, p_fg, _ = custom_pill_colors()
             else:
                 p_fg = (0.14, 0.12, 0.10) if p_st == "paper" else ((0.20, 0.14, 0.08) if p_st == "kraft" else ((0.09, 0.15, 0.24) if p_st == "frost" else ((0.40, 1.0, 0.62) if p_st == "crt" else (0.96, 0.97, 1.0))))
-            self._draw_text(cr, preview_txt, rx + rw * 0.5 + (8.0 * sc if has_wave else 0.0), ry + rh * 0.5, 0.96 * oa, self._font, color=p_fg)
+            p_fam = str(APP_SETTINGS.get("font_family") or "").strip() or "Adwaita Sans"
+            p_fsz = int(APP_SETTINGS.get("font_size") or 0) or 10
+            preview_font = Pango.FontDescription(f"{p_fam} SemiBold {max(8.5, min(20.0, p_fsz * 0.9)):g}")
+            self._draw_text(cr, preview_txt, rx + rw * 0.5 + (8.0 * sc if has_wave else 0.0), ry + rh * 0.5, 0.96 * oa, preview_font, color=p_fg)
 
         if flash > 0.01:
             _rounded_rect(cr, rx, ry, rw, rh, box_r)
@@ -1229,9 +1622,13 @@ class LayoutEditor(Gtk.Window):
         btns: list[tuple[str, str, float, object, bool, bool]] = []
         if self.n_monitors > 1:
             for mi in range(self.n_monitors):
-                btns.append(("monitor", tr("mon_short", n=mi + 1), 66.0, mi, self.monitor_idx == mi, False))
-        btns.append(("grid", tr("grid"), 64.0, "grid", self._show_grid, False))
-        btns.append(("done", tr("btn_done"), 76.0, "done", False, True))
+                btns.append(("monitor", tr("mon_short", n=mi + 1), 62.0, mi, self.monitor_idx == mi, False))
+        btns.append(("themes", tr("themes"), 70.0, "themes", self._inspector_open and self._inspector_target == "themes", False))
+        btns.append(("undo", "↶", 32.0, "undo", False, False))
+        btns.append(("redo", "↷", 32.0, "redo", False, False))
+        btns.append(("compare", tr("before_after_on") if self._compare_before else tr("before_after_off"), 94.0, "compare", self._compare_before, False))
+        btns.append(("grid", tr("grid"), 60.0, "grid", self._show_grid, False))
+        btns.append(("done", tr("btn_done"), 72.0, "done", False, True))
 
         bar_w = sum(w for _, _, w, _, _, _ in btns) + gap * (len(btns) - 1) + pad * 2
         bar_h = 40.0
@@ -1281,7 +1678,16 @@ class LayoutEditor(Gtk.Window):
         inner_w = pw - 32.0
         y = py + 14.0
 
-        if self._gallery_open:
+        if self._subview in ("fonts", "import", "name_input"):
+            self._draw_chip(cr, x0, y, 78.0, 28.0, tr("back"), False, "subview_back", "back", accent, pa)
+            stitle = tr("choose_font") if self._subview == "fonts" else (tr("import_theme") if self._subview == "import" else (tr("theme_rename") if self._input_mode == "rename" else tr("theme_name_prompt")))
+            self._draw_text(cr, stitle, x0 + 88.0, y + 14.0, 0.92 * pa, self._font_sm, align="left")
+        elif target == "themes":
+            title = tr("themes")
+            if self._theme_status and time.monotonic() < self._theme_status_until:
+                title = f"{title} · {self._theme_status}"
+            self._draw_text(cr, title, x0, y + 14.0, 0.95 * pa, self._font, align="left")
+        elif self._gallery_open:
             self._draw_chip(cr, x0, y, 78.0, 28.0, tr("back"), False, "back_gallery", "back", accent, pa)
             title = tr("pill_style_title") if target == "pill" else tr("eq_style_title")
             self._draw_text(cr, title, x0 + 88.0, y + 14.0, 0.92 * pa, self._font_sm, align="left")
@@ -1297,38 +1703,159 @@ class LayoutEditor(Gtk.Window):
         _rounded_rect(cr, px + 8.0, y - 4.0, pw - 16.0, max(1.0, ph - (y - py) - 6.0), 10.0)
         cr.clip()
 
+        if self._subview == "fonts":
+            _rounded_rect(cr, x0, y, inner_w, 26.0, 8.0)
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.08 * pa)
+            cr.fill_preserve()
+            cr.set_source_rgba(ar, ag, ab, 0.55 * pa)
+            cr.set_line_width(1.0)
+            cr.stroke()
+            cur_q = self._font_search
+            cursor = "|" if int(time.monotonic() * 2.0) % 2 == 0 else ""
+            search_lbl = f"{cur_q}{cursor}" if cur_q else f"{tr('font_label')}..."
+            self._draw_text(cr, search_lbl, x0 + 10.0, y + 13.0, (0.95 if cur_q else 0.48) * pa, self._font_sm, align="left")
+            by = y + 34.0
+            fams = self._filtered_fonts()
+            cur_fam = str(APP_SETTINGS.get("font_family") or "").strip()
+            for fam in fams[self._font_scroll : self._font_scroll + 8]:
+                f_desc = Pango.FontDescription(f"{fam} 10")
+                self._draw_chip(cr, x0, by, inner_w, 24.0, fam, fam == cur_fam, "font_pick_item", fam, accent, pa, font=f_desc)
+                by += 28.0
+            cr.restore()
+            cr.restore()
+            return
+
+        if self._subview == "import":
+            by = y
+            if not self._import_files:
+                self._draw_text(cr, tr("no_themes"), x0 + inner_w * 0.5, by + 16.0, 0.62 * pa, self._font_sm)
+            else:
+                for fn, full in self._import_files[self._import_scroll : self._import_scroll + 8]:
+                    self._draw_chip(cr, x0, by, inner_w, 28.0, fn, False, "import_pick_item", full, accent, pa)
+                    by += 32.0
+            cr.restore()
+            cr.restore()
+            return
+
+        if self._subview == "name_input":
+            _rounded_rect(cr, x0, y + 4.0, inner_w, 30.0, 8.0)
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.09 * pa)
+            cr.fill_preserve()
+            cr.set_source_rgba(ar, ag, ab, 0.72 * pa)
+            cr.set_line_width(1.2)
+            cr.stroke()
+            cursor = "|" if int(time.monotonic() * 2.0) % 2 == 0 else ""
+            self._draw_text(cr, f"{self._input_text}{cursor}", x0 + 10.0, y + 19.0, 0.96 * pa, self._font, align="left")
+            hw = (inner_w - gap) * 0.5
+            self._draw_chip(cr, x0, y + 46.0, hw, 28.0, tr("back"), False, "input_cancel", "cancel", accent, pa)
+            self._draw_chip(cr, x0 + hw + gap, y + 46.0, hw, 28.0, tr("btn_done"), False, "input_ok", "ok", accent, pa, is_accent=True)
+            cr.restore()
+            cr.restore()
+            return
+
+        if target == "themes":
+            self._draw_chip(cr, x0, y, inner_w, 28.0, tr("save_theme"), False, "theme_save_new", "save", accent, pa, is_accent=True)
+            by = y + 36.0
+            if not self._themes_cache:
+                self._draw_text(cr, tr("no_themes"), x0 + inner_w * 0.5, by + 16.0, 0.62 * pa, self._font_sm)
+                by += 36.0
+            else:
+                for ti, t in enumerate(self._themes_cache[:6]):
+                    row_w = inner_w - 4 * 26.0 - 4.0
+                    self._draw_chip(cr, x0, by, row_w, 28.0, t["name"], False, "theme_apply", ti, accent, pa)
+                    rx_btn = x0 + row_w + 4.0
+                    for bkind, blbl in (("theme_update", "↻"), ("theme_rename", "✎"), ("theme_export", "↗"), ("theme_delete", "×")):
+                        self._draw_chip(cr, rx_btn, by, 24.0, 28.0, blbl, False, bkind, ti, accent, pa)
+                        rx_btn += 26.0
+                    by += 34.0
+            by += 6.0
+            hw = (inner_w - gap) * 0.5
+            self._draw_chip(cr, x0, by, hw, 28.0, tr("import_theme"), False, "theme_import", "import", accent, pa)
+            self._draw_chip(cr, x0 + hw + gap, by, hw, 28.0, tr("export_theme"), False, "theme_export", "current", accent, pa)
+            cr.restore()
+            cr.restore()
+            return
+
         gal_a = self._gallery_anim * pa
         set_a = (1.0 - self._gallery_anim) * pa
 
         if set_a > 0.02:
             by = y
             bx0 = x0 - self._gallery_anim * 22.0
-            self._draw_style_button(cr, bx0, by, inner_w, target, accent, set_a)
-            by += 50.0
             if target == "pill":
-                max_pill_w = int(max(520, self.mon_w - 40))
-                for spec in (
-                    (self._pill_key("opacity"), tr("opacity"), 0.35, 1.0, 0.02, False, lambda v: f"{int(round(v * 100))}%"),
-                    (self._pill_key("radius"), tr("radius"), 6, 22, 1, True, lambda v: f"{int(round(v))} px"),
-                    (self._pill_key("scale"), tr("scale"), 0.70, 1.55, 0.02, False, lambda v: f"{int(round(v * 100))}%"),
-                    (self._pill_key("width"), tr("width"), 360, max_pill_w, 10, True, lambda v: f"{int(round(v))} px"),
-                ):
-                    self._draw_slider(cr, bx0, by, inner_w, *spec, accent, set_a)
-                    by += 27.0
-                if APP_SETTINGS.get("pill_style", "glass") == "custom":
-                    by += 4.0
+                tw_tab = (inner_w - gap * 2.0) / 3.0
+                self._draw_chip(cr, bx0, by, tw_tab, 26.0, tr("tab_look"), self._pill_tab == "look", "pill_tab", "look", accent, set_a)
+                self._draw_chip(cr, bx0 + tw_tab + gap, by, tw_tab, 26.0, tr("tab_font"), self._pill_tab == "font", "pill_tab", "font", accent, set_a)
+                self._draw_chip(cr, bx0 + (tw_tab + gap) * 2.0, by, tw_tab, 26.0, tr("tab_sync"), self._pill_tab == "sync", "pill_tab", "sync", accent, set_a)
+                by += 34.0
+                if self._pill_tab == "sync":
+                    ms_u = tr("ms_unit")
                     for spec in (
-                        ("pill_custom_hue", tr("custom_hue"), 0.0, 1.0, 0.01, False, lambda v: f"{int(round(v * 360))}°"),
-                        ("pill_custom_luma", tr("custom_luma"), 0.02, 0.96, 0.01, False, lambda v: f"{int(round(v * 100))}%"),
-                        ("pill_custom_text", tr("custom_text"), 0.06, 1.0, 0.02, False, lambda v: f"{int(round(v * 100))}%"),
+                        ("sync_offset_ms", tr("sync_offset"), -500, 500, 10, True, lambda v: f"{int(round(v)):+d} {ms_u}"),
+                        ("progress_smooth", tr("smoothness"), 0.05, 0.35, 0.01, False, lambda v: f"{v:.2f}"),
                     ):
                         self._draw_slider(cr, bx0, by, inner_w, *spec, accent, set_a)
                         by += 27.0
-                by += 8.0
-                tw = (inner_w - gap) * 0.5
-                self._draw_chip(cr, bx0, by, tw, 28.0, tr("mini_wave"), bool(APP_SETTINGS.get("show_mini_wave", True)), "toggle", "show_mini_wave", accent, set_a)
-                self._draw_chip(cr, bx0 + tw + gap, by, tw, 28.0, tr("on_top"), bool(APP_SETTINGS.get("lyrics_on_top", False)), "toggle", "lyrics_on_top", accent, set_a)
+                    by += 8.0
+                    tw = (inner_w - gap) * 0.5
+                    self._draw_chip(cr, bx0, by, tw, 28.0, tr("word_sync"), bool(APP_SETTINGS.get("use_lyricsplus", True)), "toggle", "use_lyricsplus", accent, set_a)
+                    self._draw_chip(cr, bx0 + tw + gap, by, tw, 28.0, tr("pseudo_karaoke"), bool(APP_SETTINGS.get("word_fallback_sweep", False)), "toggle", "word_fallback_sweep", accent, set_a)
+                elif self._pill_tab == "font":
+                    cur_fam = str(APP_SETTINGS.get("font_family") or "").strip() or tr("font_default")
+                    self._draw_chip(cr, bx0, by, inner_w - 64.0, 28.0, f"{tr('font_label')}: {cur_fam}", False, "pick_font", "font", accent, set_a, is_accent=True)
+                    self._draw_chip(cr, bx0 + inner_w - 58.0, by, 58.0, 28.0, tr("btn_reset"), False, "reset_font", "font", accent, set_a)
+                    by += 36.0
+                    cur_fsz = int(APP_SETTINGS.get("font_size") or 0)
+                    for spec in (
+                        ("font_size", tr("font_size"), 0, 28, 1, True, lambda v: tr("font_default") if int(round(v)) <= 0 else f"{int(round(v))} pt"),
+                        ("glow_intensity", tr("glow"), 0.0, 2.0, 0.05, False, lambda v: f"{int(round(v * 100))}%"),
+                        ("word_swell", tr("word_swell"), 0.0, 0.14, 0.005, False, lambda v: f"+{v * 100:.1f}%"),
+                    ):
+                        self._draw_slider(cr, bx0, by, inner_w, *spec, accent, set_a)
+                        by += 27.0
+                    by += 8.0
+                    self._draw_chip(cr, bx0, by, inner_w, 28.0, tr("show_dots"), bool(APP_SETTINGS.get("show_embers", True)), "toggle", "show_embers", accent, set_a)
+                else:
+                    self._draw_style_button(cr, bx0, by, inner_w, target, accent, set_a)
+                    by += 50.0
+                    max_pill_w = int(max(520, self.mon_w - 40))
+                    for spec in (
+                        (self._pill_key("opacity"), tr("opacity"), 0.35, 1.0, 0.02, False, lambda v: f"{int(round(v * 100))}%"),
+                        (self._pill_key("radius"), tr("radius"), 6, 22, 1, True, lambda v: f"{int(round(v))} px"),
+                        (self._pill_key("scale"), tr("scale"), 0.70, 1.55, 0.02, False, lambda v: f"{int(round(v * 100))}%"),
+                        (self._pill_key("width"), tr("width"), 360, max_pill_w, 10, True, lambda v: f"{int(round(v))} px"),
+                    ):
+                        self._draw_slider(cr, bx0, by, inner_w, *spec, accent, set_a)
+                        by += 27.0
+                    if APP_SETTINGS.get("pill_style", "glass") == "custom":
+                        by += 4.0
+                        for spec in (
+                            ("pill_custom_hue", tr("custom_hue"), 0.0, 1.0, 0.01, False, lambda v: f"{int(round(v * 360))}°"),
+                            ("pill_custom_luma", tr("custom_luma"), 0.02, 0.96, 0.01, False, lambda v: f"{int(round(v * 100))}%"),
+                            ("pill_custom_text", tr("custom_text"), 0.06, 1.0, 0.02, False, lambda v: f"{int(round(v * 100))}%"),
+                        ):
+                            self._draw_slider(cr, bx0, by, inner_w, *spec, accent, set_a)
+                            by += 27.0
+                    by += 4.0
+                    bm_cur = str(APP_SETTINGS.get("pill_border_mode", "auto"))
+                    self._draw_selector(cr, bx0, by, inner_w, (("auto", tr("border_auto")), ("custom", tr("border_custom"))), bm_cur, "pill_border_mode_pos", "border_mode", accent, set_a)
+                    by += 30.0
+                    for spec in (
+                        ("pill_border_width", tr("border_width"), 0.0, 4.5, 0.1, False, lambda v: tr("border_auto") if v <= 0.05 else f"{v:.1f} px"),
+                        ("pill_border_alpha", tr("border_alpha"), 0.0, 1.0, 0.02, False, lambda v: f"{int(round(v * 100))}%"),
+                    ):
+                        self._draw_slider(cr, bx0, by, inner_w, *spec, accent, set_a)
+                        by += 27.0
+                    if bm_cur == "custom":
+                        self._draw_slider(cr, bx0, by, inner_w, "pill_border_hue", tr("border_hue"), 0.0, 1.0, 0.01, False, lambda v: f"{int(round(v * 360))}°", accent, set_a)
+                        by += 27.0
+                    by += 8.0
+                    tw = (inner_w - gap) * 0.5
+                    self._draw_chip(cr, bx0, by, tw, 28.0, tr("mini_wave"), bool(APP_SETTINGS.get("show_mini_wave", True)), "toggle", "show_mini_wave", accent, set_a)
+                    self._draw_chip(cr, bx0 + tw + gap, by, tw, 28.0, tr("on_top"), bool(APP_SETTINGS.get("lyrics_on_top", False)), "toggle", "lyrics_on_top", accent, set_a)
             else:
+                self._draw_style_button(cr, bx0, by, inner_w, target, accent, set_a)
+                by += 50.0
                 self._draw_selector(cr, bx0, by, inner_w, _eq_edges(), self._eq_edge(), f"{self._eq_prefix}eq_edge_pos", "eq_edge", accent, set_a)
                 by += 36.0
                 is_vert = self._eq_edge() in ("left", "right")
@@ -1338,8 +1865,15 @@ class LayoutEditor(Gtk.Window):
                     ("eq_bars", tr("bars"), 24, 72, 4, True, lambda v: f"{int(round(v))}"),
                     ("eq_smooth", tr("smoothness"), 0.08, 0.65, 0.02, False, lambda v: f"{v:.2f}"),
                     ("eq_gap", tr("gap"), 0.10, 0.65, 0.03, False, lambda v: f"{int(round(v * 100))}%"),
+                    ("eq_alpha", tr("eq_alpha"), 0.20, 1.0, 0.02, False, lambda v: f"{int(round(v * 100))}%"),
                 ):
                     self._draw_slider(cr, bx0, by, inner_w, *spec, accent, set_a)
+                    by += 27.0
+                ec_mode = str(APP_SETTINGS.get("eq_color_mode", "cover"))
+                self._draw_selector(cr, bx0, by, inner_w, (("cover", tr("eq_color_cover")), ("custom", tr("eq_color_custom"))), ec_mode, "eq_cm_pos", "eq_color_mode", accent, set_a)
+                by += 30.0
+                if ec_mode == "custom":
+                    self._draw_slider(cr, bx0, by, inner_w, "eq_custom_hue", tr("eq_hue"), 0.0, 1.0, 0.01, False, lambda v: f"{int(round(v * 360))}°", accent, set_a)
                     by += 27.0
                 by += 8.0
                 show_lbl = tr("show_on_mon", n=self.monitor_idx + 1) if self.n_monitors > 1 else tr("show_eq")

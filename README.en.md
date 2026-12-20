@@ -12,7 +12,7 @@ https://github.com/user-attachments/assets/28458067-6051-4c92-8ab0-3729f649dae0
 
 - Line- and word-synced lyrics (Spotify, BetterLyrics, LyricsPlus, LRCLIB, optional SpicyLyrics)
 - 10 equalizer styles attachable to any screen edge (`bottom`, `top`, `left`, `right`)
-- Separate visual Layout Editor (right-click → `Layout`) and saved presets
+- Separate visual Layout & Theme Editor (`Layout`): custom font & size, border, EQ color, Undo/Redo, Before/After, and `*.kava.json` theme export/import
 - Multi-monitor support
 - Cover-matched wallpaper switching
 - Live `RU / EN` language switch
@@ -63,8 +63,8 @@ Stops the service, removes installed files, and restores `workbench.html` from `
 ## Usage
 
 - Left-click pill — expand / collapse lyrics card; click a line to seek
-- Right-click pill (or gear icon) — settings and `RU / EN` toggle
-- `Layout` button — visual editor (right-click the pill or equalizer for its own settings, `Esc` to exit)
+- Right-click pill (or gear icon) — `Layout` (quick access & styles), `Wallpapers` (with `RU / EN`), and `VSCodium / VS Code` tabs
+- Inside the editor (`Open layout editor` / `Themes` / `Font` / `Sync`): right-click the pill or equalizer for its settings, `Ctrl+Z` / `Ctrl+Shift+Z` for Undo/Redo, `Esc` to exit
 - `Ctrl` + scroll wheel on pill — nudge current track sync offset (`±50 ms`)
 
 Wallpapers:

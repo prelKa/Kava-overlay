@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import colorsys
 import math
 import os
 import time
@@ -60,7 +61,7 @@ class LyricsBar(Gtk.Window):
         self._drag_slider = None
         self._drag_kind = None
         self._hover_key = None
-        self._settings_tab = "lyrics"
+        self._settings_tab = "layout"
         self.has_secondary_mon = False
         self.parent_overlay = None
         self._wp_scroll = 0
@@ -137,11 +138,8 @@ class LyricsBar(Gtk.Window):
         self.apply_layout()
         self.set_size_request(self.WIDTH, self._win_h)
         self.resize(self.WIDTH, self._win_h)
-        self.font_desc = Pango.FontDescription("Adwaita Sans SemiBold 11.5")
-        self.exp_font_desc = Pango.FontDescription("Adwaita Sans Bold 13")
-        self.sub_font_desc = Pango.FontDescription("Adwaita Sans SemiBold 11")
-        self.bg_font_desc = Pango.FontDescription("Adwaita Sans Medium Italic 10")
-        self.meta_font_desc = Pango.FontDescription("Adwaita Sans Medium 9.5")
+        self._font_key = None
+        self._sync_fonts()
 
         self.add_events(
             Gdk.EventMask.BUTTON_PRESS_MASK
@@ -300,6 +298,14 @@ class LyricsBar(Gtk.Window):
             self.mark_dirty()
         elif kind == "wp_mode" and APP_SETTINGS.get("wp_trans_mode") != chosen:
             APP_SETTINGS["wp_trans_mode"] = chosen
+            save_settings(APP_SETTINGS, immediate=True)
+            self.mark_dirty()
+        elif kind == "quick_pill_style" and APP_SETTINGS.get("pill_style") != chosen:
+            APP_SETTINGS["pill_style"] = str(chosen)
+            if chosen != "custom":
+                APP_SETTINGS["pill_border_width"] = 0.0
+                APP_SETTINGS["pill_border_alpha"] = 1.0
+                APP_SETTINGS["pill_border_mode"] = "auto"
             save_settings(APP_SETTINGS, immediate=True)
             self.mark_dirty()
 
@@ -495,7 +501,22 @@ class LyricsBar(Gtk.Window):
                             self.settings_mode = False
                             self.expanded = False
                             self.mark_dirty()
-                            self.parent_overlay.open_layout_editor()
+                            if payload == "themes":
+                                self.parent_overlay.open_layout_editor(initial_panel="themes")
+                            elif payload == "font":
+                                self.parent_overlay.open_layout_editor(initial_panel="pill", initial_pill_tab="font", open_fonts=True)
+                            elif payload == "sync":
+                                self.parent_overlay.open_layout_editor(initial_panel="pill", initial_pill_tab="sync")
+                            else:
+                                self.parent_overlay.open_layout_editor()
+                        elif kind == "quick_pill_style":
+                            APP_SETTINGS["pill_style"] = str(payload)
+                            if payload != "custom":
+                                APP_SETTINGS["pill_border_width"] = 0.0
+                                APP_SETTINGS["pill_border_alpha"] = 1.0
+                                APP_SETTINGS["pill_border_mode"] = "auto"
+                            save_settings(APP_SETTINGS, immediate=True)
+                            self.mark_dirty()
                         elif kind == "reset":
                             APP_SETTINGS.clear()
                             APP_SETTINGS.update(DEFAULT_SETTINGS)
@@ -680,7 +701,7 @@ class LyricsBar(Gtk.Window):
         else:
             self.settings_anim = target_set
 
-        tab_map = {"lyrics": 0.0, "wp": 1.0, "ide": 2.0}
+        tab_map = {"layout": 0.0, "wp": 1.0, "ide": 2.0}
         target_tab = tab_map.get(self._settings_tab, 0.0)
         if abs(target_tab - self._tab_anim) > 0.004:
             self._tab_anim += (target_tab - self._tab_anim) * 0.18
@@ -939,6 +960,20 @@ class LyricsBar(Gtk.Window):
                     cr.restore()
             cr.restore()
 
+    def _sync_fonts(self) -> None:
+        fam = str(APP_SETTINGS.get("font_family") or "").strip() or "Adwaita Sans"
+        raw_sz = int(APP_SETTINGS.get("font_size") or 0)
+        key = (fam, raw_sz)
+        if getattr(self, "_font_key", None) == key:
+            return
+        self._font_key = key
+        base = float(raw_sz) if raw_sz > 0 else 11.5
+        self.font_desc = Pango.FontDescription(f"{fam} SemiBold {base:g}")
+        self.exp_font_desc = Pango.FontDescription(f"{fam} Bold {base + 1.5:g}")
+        self.sub_font_desc = Pango.FontDescription(f"{fam} SemiBold {max(8.5, base - 0.5):g}")
+        self.bg_font_desc = Pango.FontDescription(f"{fam} Medium Italic {max(8.0, base - 1.5):g}")
+        self.meta_font_desc = Pango.FontDescription("Adwaita Sans Medium 9.5")
+
     def on_draw(self, widget, cr) -> bool:
         cr.save()
         cr.set_operator(cairo.OPERATOR_CLEAR)
@@ -948,6 +983,7 @@ class LyricsBar(Gtk.Window):
         if self.bar_open <= 0.004:
             return False
 
+        self._sync_fonts()
         w = widget.get_allocated_width()
         exp = ease_in_out_cubic(self.expand_anim)
         max_tw = w - 80
@@ -1155,7 +1191,23 @@ class LyricsBar(Gtk.Window):
             cr.paint()
             cr.restore()
 
-        if p_style == "neon":
+        b_w_ovr = float(APP_SETTINGS.get("pill_border_width", 0.0) or 0.0)
+        b_alpha_ovr = max(0.0, min(1.0, float(APP_SETTINGS.get("pill_border_alpha", 1.0))))
+        b_mode_ovr = str(APP_SETTINGS.get("pill_border_mode", "auto"))
+        if b_w_ovr > 0.01 or b_mode_ovr == "custom" or b_alpha_ovr < 0.999:
+            b_lw = b_w_ovr if b_w_ovr > 0.01 else (1.6 + 0.6 * press_p)
+            if b_mode_ovr == "custom":
+                bh = max(0.0, min(1.0, float(APP_SETTINGS.get("pill_border_hue", 0.58))))
+                br, bg_c, bb = colorsys.hls_to_rgb(bh, 0.70, 0.78)
+                cr.set_source_rgba(br, bg_c, bb, 0.92 * b_alpha_ovr * alpha)
+            else:
+                edge = cairo.LinearGradient(pill_x, pill_y, pill_x + pill_w, pill_y + pill_h)
+                edge.add_color_stop_rgba(0.0, min(1.0, s0[0] + 0.18), min(1.0, s0[1] + 0.18), min(1.0, s0[2] + 0.18), 0.92 * b_alpha_ovr * alpha)
+                edge.add_color_stop_rgba(1.0, min(1.0, s2[0] + 0.18), min(1.0, s2[1] + 0.18), min(1.0, s2[2] + 0.18), 0.92 * b_alpha_ovr * alpha)
+                cr.set_source(edge)
+            cr.set_line_width(b_lw)
+            cr.stroke()
+        elif p_style == "neon":
             cr.save()
             cr.clip_preserve()
             edge_in = cairo.LinearGradient(pill_x, pill_y, pill_x + pill_w, pill_y + pill_h)

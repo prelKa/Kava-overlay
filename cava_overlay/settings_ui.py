@@ -14,7 +14,7 @@ from .ide_sync import detect_ide_env
 
 class SettingsPanel:
 
-    TAB_KEYS = ("lyrics", "wp", "ide")
+    TAB_KEYS = ("layout", "wp", "ide")
 
     def __init__(self, bar) -> None:
         self.bar = bar
@@ -34,7 +34,7 @@ class SettingsPanel:
         b = self.bar
         r_c, g_c, b_c = b.accent_rgb
         tab_defs = (
-            ("lyrics", tr("tab_lyrics")),
+            ("layout", tr("btn_layout")),
             ("wp", tr("tab_wp")),
             ("ide", detect_ide_env()["label"]),
         )
@@ -300,6 +300,58 @@ class SettingsPanel:
             return
         b = self.bar
         ty_cur, is_interactive, bx0 = y, tab_alpha > 0.5, x0 + slide_x
+        if tab_name == "layout":
+            r_c, g_c, b_c = b.accent_rgb
+            hov_ed = b._anim_val("hov_open_ed", 1.0 if b._hover_key == "open_ed" else 0.0)
+            btn_h = 34.0
+            cr.set_source_rgba(r_c, g_c, b_c, (0.22 + 0.12 * hov_ed) * tab_alpha)
+            self.draw_rounded_rect(cr, bx0, ty_cur, inner_w, btn_h, 10.0)
+            cr.fill()
+            cr.set_source_rgba(r_c, g_c, b_c, (0.52 + 0.28 * hov_ed) * tab_alpha)
+            cr.set_line_width(1.2)
+            self.draw_rounded_rect(cr, bx0, ty_cur, inner_w, btn_h, 10.0)
+            cr.stroke()
+            b.renderer.draw_sub_text(
+                cr, tr("open_layout_editor"), bx0 + inner_w * 0.5, ty_cur + btn_h * 0.5, inner_w - 16.0, 0.96 * tab_alpha, b.meta_font_desc, (0.98, 0.99, 1.0)
+            )
+            if is_interactive:
+                b._setting_hitboxes.append(("layout_edit", (bx0, ty_cur, inner_w, btn_h), "editor"))
+            ty_cur += btn_h + 10.0
+
+            quick_styles = [
+                ("glass", tr("ps_glass")),
+                ("neon", tr("ps_neon")),
+                ("aurora", tr("ps_aurora")),
+                ("outline", tr("ps_outline")),
+                ("oled", tr("ps_oled")),
+                ("custom", tr("ps_custom")),
+            ]
+            self._draw_selector(
+                cr, bx0, ty_cur, inner_w, quick_styles, str(APP_SETTINGS.get("pill_style", "glass")), "q_ps_pos", "quick_pill_style", 4.0, tab_alpha, is_interactive
+            )
+            ty_cur += 34.0
+
+            gap = 8.0
+            aw = (inner_w - gap * 2.0) / 3.0
+            for ai, (pl, lbl) in enumerate((("themes", tr("themes")), ("font", tr("tab_font")), ("sync", tr("tab_sync")))):
+                ax = bx0 + ai * (aw + gap)
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.08 * tab_alpha)
+                self.draw_rounded_rect(cr, ax, ty_cur, aw, 26.0, 9.0)
+                cr.fill()
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.16 * tab_alpha)
+                cr.set_line_width(1.0)
+                self.draw_rounded_rect(cr, ax, ty_cur, aw, 26.0, 9.0)
+                cr.stroke()
+                b.renderer.draw_sub_text(cr, lbl, ax + aw * 0.5, ty_cur + 13.0, aw - 8.0, 0.92 * tab_alpha, b.meta_font_desc, (0.96, 0.97, 1.0))
+                if is_interactive:
+                    b._setting_hitboxes.append(("layout_edit", (ax, ty_cur, aw, 26.0), pl))
+            ty_cur += 34.0
+
+            row_y = ty_cur + 2.0 + (1.0 - sa) * 16.0
+            self._draw_toggles(cr, bx0, row_y, inner_w, [("show_lyrics_pill", tr("show_pill")), ("show_bottom_cava", tr("eq"))], tab_alpha, is_interactive)
+            t2 = [("show_secondary_cava", tr("show_sec_eq")), ("lyrics_on_top", tr("on_top"))] if b.has_secondary_mon else [("lyrics_on_top", tr("on_top"))]
+            self._draw_toggles(cr, bx0, row_y + 30.0, inner_w, t2, tab_alpha, is_interactive)
+            return
         if tab_name == "wp":
             modes = [
                 ("random", tr("wp_random")),
@@ -339,19 +391,7 @@ class SettingsPanel:
                 ("ide_wp_enabled", tr("ide_wp")),
             ]
         else:
-            ms_u = tr("ms_unit")
-            sliders = [
-                ("sync_offset_ms", tr("sync_offset"), -500, 500, 10, True, lambda v: f"{int(round(v)):+d} {ms_u}"),
-                ("progress_smooth", tr("smoothness"), 0.05, 0.35, 0.01, False, lambda v: f"{v:.2f}"),
-                ("word_swell", tr("word_swell"), 0.0, 0.14, 0.005, False, lambda v: f"+{v * 100:.1f}%"),
-                ("glow_intensity", tr("glow"), 0.0, 2.0, 0.05, False, lambda v: f"{int(round(v * 100))}%"),
-            ]
-            toggles = [
-                ("show_embers", tr("show_dots")),
-                ("lyrics_on_top", tr("on_top")),
-                ("use_lyricsplus", "Word-sync"),
-                ("word_fallback_sweep", tr("pseudo_karaoke")),
-            ]
+            return
 
         ty_cur = self._draw_sliders(cr, bx0, ty_cur, inner_w, sliders, sa, tab_alpha, is_interactive)
         if len(toggles) == 4:
@@ -413,7 +453,6 @@ class SettingsPanel:
         btns = (
             ("reset", tr("btn_reset")),
             ("reload", tr("btn_reload")),
-            ("layout_edit", tr("btn_layout")),
             ("close_settings", tr("btn_done")),
         )
         gap = 6.0

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import colorsys
 import math
 
 import cairo
 from gi.repository import Gtk, GtkLayerShell
 
-from .config import APP_SETTINGS, EQ_HEIGHT, GAP_RATIO
+from .config import APP_SETTINGS, EQ_HEIGHT, GAP_RATIO, clamp
 
 
 _GRAD_CACHE: dict[tuple, tuple[cairo.SurfacePattern, cairo.SurfacePattern]] = {}
@@ -91,6 +92,21 @@ def draw_equalizer_bars(
     req_bars = max(16, min(len(smooth), int(APP_SETTINGS.get("eq_bars", len(smooth)))))
     raw_h = eq_height_override if eq_height_override is not None else float(APP_SETTINGS.get("eq_height", EQ_HEIGHT))
     eq_h = max(60.0, raw_h) * vis
+    eq_alpha = clamp(float(APP_SETTINGS.get("eq_alpha", 1.0)), 0.20, 1.0)
+    vis = vis * eq_alpha
+    if APP_SETTINGS.get("eq_color_mode", "cover") == "custom":
+        eh = clamp(float(APP_SETTINGS.get("eq_custom_hue", 0.58)), 0.0, 1.0)
+        c_lo = colorsys.hls_to_rgb(eh, 0.62, 0.72)
+        c_hi = colorsys.hls_to_rgb((eh + 0.08) % 1.0, 0.74, 0.80)
+
+        def _custom_color(t: float) -> tuple[float, float, float]:
+            return (
+                c_lo[0] + (c_hi[0] - c_lo[0]) * t,
+                c_lo[1] + (c_hi[1] - c_lo[1]) * t,
+                c_lo[2] + (c_hi[2] - c_lo[2]) * t,
+            )
+
+        color_fn = _custom_color
     gap_ratio = max(0.08, min(0.75, float(APP_SETTINGS.get("eq_gap", GAP_RATIO))))
     style = style_override if style_override else APP_SETTINGS.get("eq_style", "bars")
 

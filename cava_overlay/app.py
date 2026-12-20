@@ -296,7 +296,7 @@ class CavaOverlay(Gtk.Window):
                 mons.append(sec._monitor)
         return mons
 
-    def open_layout_editor(self, monitor_idx: int = 0) -> None:
+    def open_layout_editor(self, monitor_idx: int = 0, initial_panel: str | None = None, initial_pill_tab: str | None = None, open_fonts: bool = False) -> None:
         if self._layout_editor is not None:
             return
         mons = self._layout_monitors()
@@ -310,7 +310,17 @@ class CavaOverlay(Gtk.Window):
         else:
             if idx - 1 < len(self.secondary_overlays):
                 self.secondary_overlays[idx - 1].hide()
-        self._layout_editor = LayoutEditor(self, mons[idx], monitor_idx=idx, n_monitors=len(mons))
+        ed = LayoutEditor(self, mons[idx], monitor_idx=idx, n_monitors=len(mons))
+        if initial_panel in ("themes", "pill", "eq"):
+            ed._inspector_target = initial_panel
+            ed._inspector_open = True
+            if initial_pill_tab in ("look", "font", "sync"):
+                ed._pill_tab = initial_pill_tab
+            if open_fonts and initial_panel == "pill":
+                ed._open_font_picker()
+            ed._panel_target_xy = [(ed.mon_w - ed.PANEL_W) * 0.5, 66.0]
+            ed._panel_xy = list(ed._panel_target_xy)
+        self._layout_editor = ed
         self._layout_editor.show_all()
 
     def switch_layout_editor_monitor(self, monitor_idx: int) -> None:
