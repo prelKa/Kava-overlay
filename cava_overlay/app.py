@@ -1044,7 +1044,9 @@ class CavaOverlay(Gtk.Window):
             if elapsed_ms >= trans_ms and self.plasma_ready:
                 self.trans_active = False
                 if self.get_visible():
-                    self.hide()
+                    # Clear to transparent instead of hide() so KWin never plays
+                    # a window-close scale/fade ghost over the real wallpaper.
+                    self.queue_draw()
             else:
                 full_redraw = True
 

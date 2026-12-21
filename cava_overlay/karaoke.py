@@ -26,7 +26,7 @@ class _WordGeom:
     mask: cairo.ImageSurface
     glow_mask: cairo.ImageSurface | None
     mask_x: int
-    mask_y: int
+    mask_y: float
     spans: list[tuple[WordSpan, float, float]]  # (span, frac_start, frac_end) within word
 
 
@@ -198,6 +198,7 @@ class KaraokeRenderer:
         layout.set_alignment(align)
         layout.set_text(text, -1)
         _ink, logical = layout.get_pixel_extents()
+        line_baseline = layout.get_baseline() / Pango.SCALE
         ellipsized = bool(layout.is_ellipsized())
 
         words: list[_WordGeom] = []
@@ -212,6 +213,7 @@ class KaraokeRenderer:
                 w_layout.set_font_description(font_desc)
                 w_layout.set_text(wtxt, -1)
                 _wi, wlog = w_layout.get_pixel_extents()
+                w_baseline = w_layout.get_baseline() / Pango.SCALE
                 ww = max(1, int(math.ceil(wlog.width)))
                 wh = max(1, int(math.ceil(wlog.height)))
                 mask, glow_mask = _make_word_mask(w_layout, ww, wh, with_glow=True)
@@ -236,7 +238,7 @@ class KaraokeRenderer:
                         mask=mask,
                         glow_mask=glow_mask,
                         mask_x=0,
-                        mask_y=0,
+                        mask_y=line_baseline - w_baseline,
                         spans=attached,
                     )
                 )
@@ -485,7 +487,7 @@ class KaraokeRenderer:
                 cr.translate(-w_cx, -cy)
 
             mx = wx - _PAD
-            my = ty - _PAD
+            my = ty + wg.mask_y - _PAD
 
             if wp < 0.999:
                 cr.set_source_rgba(base_rgb[0], base_rgb[1], base_rgb[2], (0.34 if dark_text else 0.36) * alpha)
