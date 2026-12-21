@@ -5,7 +5,11 @@ import time
 import urllib.request
 from typing import Callable
 
-from gi.repository import Gio, GLib
+try:
+    from gi.repository import Gio, GLib
+except ImportError:
+    Gio = None  # type: ignore[assignment]
+    GLib = None  # type: ignore[assignment]
 
 from .config import MPRIS_PATH, MPRIS_PLAYER_IFACE, SPOTIFY_BUS, log
 
@@ -123,6 +127,8 @@ class SpotifyWatcher:
         self._on_seek = on_seek
         self._on_vanished = on_vanished
 
+        if Gio is None or GLib is None:
+            raise RuntimeError("PyGObject (gi.repository.Gio/GLib) is required for SpotifyWatcher")
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         self.active_bus = ""
         self._owner_to_bus: dict[str, str] = {}
