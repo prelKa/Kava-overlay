@@ -38,9 +38,10 @@ systemctl reboot
 ```bash
 git clone https://github.com/prelKa/Kava-overlay.git
 cd Kava-overlay
-chmod +x install.sh uninstall.sh
 ./install.sh
 ```
+
+Запускай **без `sudo`** (если права потерялись при распаковке архива — используй `bash install.sh`). Если не хватает пакетов на Fedora/Arch/Ubuntu/Debian, установщик сам покажет команду и предложит поставить их.
 
 По умолчанию установщик не трогает VS Code / VSCodium. Если нужна синхронизация тем в редакторе:
 

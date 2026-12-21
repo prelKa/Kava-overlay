@@ -38,9 +38,10 @@ systemctl reboot
 ```bash
 git clone https://github.com/prelKa/Kava-overlay.git
 cd Kava-overlay
-chmod +x install.sh uninstall.sh
 ./install.sh
 ```
+
+Run it **without `sudo`** (if downloading a ZIP stripped execute permissions, run `bash install.sh`). On Fedora/Arch/Ubuntu/Debian, if dependencies are missing, the installer prints the command and offers to install them.
 
 The installer does not touch VS Code / VSCodium by default. To enable IDE theme sync:
 
