@@ -47,7 +47,7 @@ from .i18n import tr  # noqa: E402
 from .lyrics_fetcher import fetch_synced_lyrics
 from .lyrics_models import LyricsResult  # noqa: E402
 from .audio import AudioCapture
-from .spotify import SpotifyWatcher, detect_persona_mode, fetch_track_year  # noqa: E402
+from .spotify import SpotifyWatcher, detect_persona_mode, fetch_track_year, normalize_mpris_artist_title  # noqa: E402
 from .pill import LyricsBar  # noqa: E402
 from .equalizer import TopEqualizerOverlay, draw_equalizer_bars
 from .layout_editor import LayoutEditor
@@ -378,37 +378,40 @@ class CavaOverlay(Gtk.Window):
         return new_val
 
     def update_metadata(self, meta: dict) -> None:
-        art_url = meta.get("mpris:artUrl")
-        artist = (meta.get("xesam:artist") or [""])[0]
-        title = meta.get("xesam:title", "")
+        art_url = meta.get("mpris:artUrl") or ""
+        raw_artist = (meta.get("xesam:artist") or [""])[0]
+        raw_title = meta.get("xesam:title", "")
         album = meta.get("xesam:album", "")
         length_s = int((meta.get("mpris:length") or 0) / 1_000_000)
-        track_id = meta.get("mpris:trackid") or f"{artist}-{title}"
-        track_key = (track_id, art_url)
-        if not art_url or track_key == self.current_track_key:
+        track_id = meta.get("mpris:trackid") or f"{raw_artist}-{raw_title}"
+        is_spotify = "spotify" in str(track_id).lower()
+        artist, title = normalize_mpris_artist_title(raw_artist, raw_title, track_id)
+        sync_id = track_id if is_spotify else f"{artist}—{title}"
+        track_key = (track_id, art_url) if is_spotify else (track_id, artist, title, art_url)
+        if (not title and not artist) or (is_spotify and not art_url) or track_key == self.current_track_key:
             return
         self.current_track_key = track_key
-        self.current_track_id = track_id
-        self.track_sync_offset_ms = get_track_sync_offset_ms(track_id)
+        self.current_track_id = sync_id
+        self.track_sync_offset_ms = get_track_sync_offset_ms(sync_id)
         self.spotify.current_track_id = track_id
         self.current_persona_mode = detect_persona_mode(artist, title, album)
         base_label = f"{artist} — {title}" if artist else title
-        cached_year = self.year_cache.get(track_id)
+        cached_year = self.year_cache.get(sync_id)
         self.current_track_label = f"{base_label} · {cached_year}" if cached_year else base_label
         self.spotify.pos_sec = 0.0
         self.spotify.pos_updated_at = time.monotonic()
         self.spotify.poll_position()
 
-        if track_id not in self.year_cache:
+        if sync_id not in self.year_cache:
             def year_worker() -> None:
                 yr = fetch_track_year(meta, track_id)
-                self.year_cache[track_id] = yr
+                self.year_cache[sync_id] = yr
                 if yr and self.current_track_key == track_key:
                     GLib.idle_add(self._set_track_year, track_key, base_label, yr)
 
             threading.Thread(target=year_worker, daemon=True, name="track-year").start()
 
-        lyrics_key = (track_id, length_s)
+        lyrics_key = (track_id, artist, title, length_s)
         if lyrics_key in self.lyrics_cache:
             self._lyrics_loading = False
             self.set_lyrics(self.lyrics_cache[lyrics_key])
@@ -433,6 +436,9 @@ class CavaOverlay(Gtk.Window):
             threading.Thread(target=lyrics_worker, daemon=True, name="lyrics-fetch").start()
 
         def wp_worker() -> None:
+            if not art_url:
+                GLib.idle_add(self.set_target_palette, DEFAULT_STOPS)
+                return
             try:
                 time.sleep(0.15)
                 if self.current_track_key != track_key:
@@ -966,7 +972,7 @@ class CavaOverlay(Gtk.Window):
         self._sync_settings(now)
 
         if self.spotify.playing:
-            self.audio.ensure_tap_async(now, min_interval=8.0)
+            self.audio.ensure_tap_async(now, min_interval=8.0, player_hint=self.spotify.active_player_hint)
             if now - self.last_pos_poll >= 0.45:
                 self.last_pos_poll = now
                 self.spotify.poll_position()

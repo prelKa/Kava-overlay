@@ -73,9 +73,10 @@ def _get_spicy_api_key() -> str:
 
 
 def _extract_spotify_id(track_id: str) -> str:
-    if not track_id:
+    raw = str(track_id or "")
+    if not raw or "spotify" not in raw.lower():
         return ""
-    m = re.search(r"([A-Za-z0-9]{22})$", str(track_id))
+    m = re.search(r"([A-Za-z0-9]{22})$", raw)
     return m.group(1) if m else ""
 
 
@@ -573,12 +574,13 @@ def fetch_synced_lyrics(
     lrc_res = None
     lrc_plain = None
 
-    has_sp_dc = bool(_get_spotify_sp_dc())
+    has_sp_id = bool(_extract_spotify_id(track_id))
+    has_sp_dc = bool(_get_spotify_sp_dc()) and has_sp_id
     futs = {
         name: fut
         for name, fut in (
             ("spotify", _FETCH_POOL.submit(fetch_spotify_official_lyrics, track_id) if has_sp_dc else None),
-            ("spicy", _FETCH_POOL.submit(fetch_spicy_lyrics, track_id) if (use_word_sources and _get_spicy_api_key()) else None),
+            ("spicy", _FETCH_POOL.submit(fetch_spicy_lyrics, track_id) if (use_word_sources and has_sp_id and _get_spicy_api_key()) else None),
             ("betterlyrics", _FETCH_POOL.submit(fetch_betterlyrics, artist, title, album, duration_s) if use_word_sources else None),
             ("lyricsplus", _FETCH_POOL.submit(fetch_lyricsplus, artist, title, album, duration_s) if use_word_sources else None),
             ("lrclib", _FETCH_POOL.submit(fetch_lrclib, artist, title, album, duration_s) if use_lrclib else None),
@@ -589,6 +591,7 @@ def fetch_synced_lyrics(
     pending = set(futs.values())
     deadline = t0 + 6.0
     word_ready_at: float | None = None
+    line_ready_at: float | None = None
 
     while pending:
         now = time.monotonic()
@@ -601,6 +604,11 @@ def fetch_synced_lyrics(
             if sp_rem <= 0.0:
                 break
             rem = min(rem, sp_rem)
+        elif line_ready_at is not None:
+            ln_rem = (line_ready_at + 1.5) - now
+            if ln_rem <= 0.0:
+                break
+            rem = min(rem, ln_rem)
         done, pending = wait(pending, timeout=rem, return_when=FIRST_COMPLETED)
         if not done:
             break
@@ -633,6 +641,11 @@ def fetch_synced_lyrics(
                 break
             if word_ready_at is None:
                 word_ready_at = time.monotonic()
+        elif line_ready_at is None and any(
+            res and res.is_synced and sum(1 for ln in res.lines if ln.text.strip()) >= 5
+            for res in (bl_res, lp_res, lrc_res)
+        ):
+            line_ready_at = time.monotonic()
 
     for fut in pending:
         log.info("Lyrics source %s skipped/timed out for %s — %s", fut_to_name[fut], artist, title)

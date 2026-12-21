@@ -332,6 +332,60 @@ class TestLyricsParsing(unittest.TestCase):
         self.assertEqual(res.source, "instrumental")
         self.assertEqual(res.lines, [])
 
+    def test_extract_spotify_id_and_player_hint(self) -> None:
+        from cava_overlay.lyrics_fetcher import _extract_spotify_id
+        from cava_overlay.spotify import normalize_mpris_artist_title, normalize_player_hint
+
+        self.assertEqual(_extract_spotify_id("/com/spotify/track/0zDfpVJpkzj9LTX3RGbG7W"), "0zDfpVJpkzj9LTX3RGbG7W")
+        self.assertEqual(_extract_spotify_id("spotify:track:1234567890123456789012"), "1234567890123456789012")
+        self.assertEqual(_extract_spotify_id("/org/mpris/MediaPlayer2/TrackList/Track123456789012345678"), "")
+        self.assertEqual(normalize_player_hint("org.mpris.MediaPlayer2.spotify"), "spotify")
+        self.assertEqual(normalize_player_hint("org.mpris.MediaPlayer2.chromium.instance12345"), "chromium")
+        self.assertEqual(normalize_player_hint("org.mpris.MediaPlayer2.mpv"), "mpv")
+        self.assertEqual(
+            normalize_mpris_artist_title("HAUNTED MOUND OFFICIAL ", "SEMATARY - SLAUGHTER HOUSE", "/org/mpris/MediaPlayer2/firefox"),
+            ("SEMATARY", "SLAUGHTER HOUSE"),
+        )
+        self.assertEqual(
+            normalize_mpris_artist_title("Channel", "Artist — Song (Official Video)", "/org/mpris/MediaPlayer2/firefox"),
+            ("Artist", "Song"),
+        )
+        # Spotify track names with hyphens must never be split
+        self.assertEqual(
+            normalize_mpris_artist_title("Птицу ЕМЪ", "Он - Чужой, Он – Плохой", "/com/spotify/track/1234567890123456789012"),
+            ("Птицу ЕМЪ", "Он - Чужой, Он – Плохой"),
+        )
+
+    def test_early_return_on_line_sync(self) -> None:
+        old_val = APP_SETTINGS.get("use_lyricsplus", True)
+        APP_SETTINGS["use_lyricsplus"] = True
+        line_res = LyricsResult(
+            lines=[LyricLine(start=float(i * 3 + 1), end=float(i * 3 + 3), text=f"Line {i}") for i in range(6)],
+            is_synced=True,
+            is_word_synced=False,
+            source="betterlyrics-line",
+        )
+
+        def hanging(*_args, **_kwargs):
+            time.sleep(3.2)
+            return None
+
+        try:
+            t0 = time.monotonic()
+            with (
+                patch("cava_overlay.lyrics_fetcher._get_spicy_api_key", return_value=""),
+                patch("cava_overlay.lyrics_fetcher._get_spotify_sp_dc", return_value=""),
+                patch("cava_overlay.lyrics_fetcher.fetch_betterlyrics", return_value=line_res),
+                patch("cava_overlay.lyrics_fetcher.fetch_lyricsplus", side_effect=hanging),
+                patch("cava_overlay.lyrics_fetcher.fetch_lrclib", side_effect=lambda *_a, **_k: (hanging(), None)),
+            ):
+                res = fetch_synced_lyrics("Artist", "Song", "", 60.0)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(res.source, "betterlyrics-line")
+            self.assertLess(elapsed, 2.2)
+        finally:
+            APP_SETTINGS["use_lyricsplus"] = old_val
+
 
 if __name__ == "__main__":
     unittest.main()
