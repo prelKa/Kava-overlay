@@ -47,7 +47,8 @@ from .i18n import tr  # noqa: E402
 from .lyrics_fetcher import fetch_synced_lyrics
 from .lyrics_models import LyricsResult  # noqa: E402
 from .audio import AudioCapture
-from .spotify import SpotifyWatcher, detect_persona_mode, fetch_track_year, normalize_mpris_artist_title  # noqa: E402
+from .mpris import MprisWatcher, normalize_mpris_artist_title  # noqa: E402
+from .spotify import detect_persona_mode, fetch_track_year  # noqa: E402
 from .pill import LyricsBar  # noqa: E402
 from .equalizer import TopEqualizerOverlay, draw_equalizer_bars
 from .layout_editor import LayoutEditor
@@ -210,7 +211,7 @@ class CavaOverlay(Gtk.Window):
         self.connect("size-allocate", self.apply_click_through)
         self.connect("destroy", self.on_destroy)
 
-        self.spotify = SpotifyWatcher(
+        self.spotify = MprisWatcher(
             on_status=self._on_playback_status,
             on_metadata=self.update_metadata,
             on_seek=self._on_seek,

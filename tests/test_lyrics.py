@@ -334,7 +334,7 @@ class TestLyricsParsing(unittest.TestCase):
 
     def test_extract_spotify_id_and_player_hint(self) -> None:
         from cava_overlay.lyrics_fetcher import _extract_spotify_id
-        from cava_overlay.spotify import normalize_mpris_artist_title, normalize_player_hint
+        from cava_overlay.mpris import normalize_mpris_artist_title, normalize_player_hint
 
         self.assertEqual(_extract_spotify_id("/com/spotify/track/0zDfpVJpkzj9LTX3RGbG7W"), "0zDfpVJpkzj9LTX3RGbG7W")
         self.assertEqual(_extract_spotify_id("spotify:track:1234567890123456789012"), "1234567890123456789012")
