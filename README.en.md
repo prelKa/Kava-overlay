@@ -2,7 +2,7 @@
 
 [Русский](README.md) | [English](README.en.md)
 
-A Wayland music overlay for Linux: floating Spotify lyrics, a Cava equalizer, cover-matched wallpaper switching, and optional live Doki theme sync for VSCodium / VS Code.
+A Wayland music overlay for Linux: floating lyrics for Spotify and other MPRIS players, a Cava equalizer, cover-matched wallpaper switching, and optional live Doki theme sync for VSCodium / VS Code.
 
 Built for my own setup (Bazzite, KDE Plasma 6 Wayland, PipeWire). Works without Spotify login.
 
@@ -10,6 +10,7 @@ https://github.com/user-attachments/assets/28458067-6051-4c92-8ab0-3729f649dae0
 
 ## Features
 
+- Support for Spotify and any MPRIS player (browsers with YouTube Music / SoundCloud, VLC, mpv, etc.) with isolated PipeWire audio capture
 - Line- and word-synced lyrics (Spotify, BetterLyrics, LyricsPlus, LRCLIB, optional SpicyLyrics)
 - 10 equalizer styles attachable to any screen edge (`bottom`, `top`, `left`, `right`)
 - Separate visual Layout & Theme Editor (`Layout`): custom font & size, border, EQ color, Undo/Redo, Before/After, and `*.kava.json` theme export/import

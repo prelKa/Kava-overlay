@@ -2,7 +2,7 @@
 
 [Русский](README.md) | [English](README.en.md)
 
-Музыкальный оверлей для Linux (Wayland): плавающие тексты песен из Spotify, эквалайзер Cava, смена обоев под обложку трека и (по желанию) живые Doki-темы в VSCodium / VS Code.
+Музыкальный оверлей для Linux (Wayland): плавающие тексты песен для Spotify и других MPRIS-плееров, эквалайзер Cava, смена обоев под обложку трека и живые Doki-темы в VSCodium / VS Code.
 
 Делал для себя на Bazzite с KDE Plasma 6 Wayland и PipeWire. Работает без авторизации в Spotify.
 
@@ -10,6 +10,7 @@ https://github.com/user-attachments/assets/28458067-6051-4c92-8ab0-3729f649dae0
 
 ## Что есть
 
+- Поддержка Spotify и любых MPRIS-плееров (браузеры с YouTube Music / SoundCloud, VLC, mpv и др.) с изолированным захватом звука в PipeWire
 - Построчные и пословные тексты песен (Spotify, BetterLyrics, LyricsPlus, LRCLIB, SpicyLyrics с ключом)
 - 10 стилей эквалайзера с привязкой к любому краю экрана (`bottom`, `top`, `left`, `right`)
 - Отдельный визуальный редактор макета и тем (`Макет`): свой шрифт и размер, обводка, цвет EQ, Undo/Redo, «До / После», сохранение и экспорт/импорт тем в `*.kava.json`
