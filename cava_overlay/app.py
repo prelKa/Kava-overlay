@@ -47,7 +47,12 @@ from .i18n import tr  # noqa: E402
 from .lyrics_fetcher import fetch_synced_lyrics
 from .lyrics_models import LyricsResult  # noqa: E402
 from .audio import AudioCapture
-from .mpris import MprisWatcher, normalize_mpris_artist_title  # noqa: E402
+from .mpris import (  # noqa: E402
+    MprisWatcher,
+    is_browser_player,
+    is_non_music_video_url,
+    normalize_mpris_artist_title,
+)
 from .spotify import detect_persona_mode, fetch_track_year  # noqa: E402
 from .pill import LyricsBar  # noqa: E402
 from .equalizer import TopEqualizerOverlay, draw_equalizer_bars
@@ -436,13 +441,21 @@ class CavaOverlay(Gtk.Window):
 
             threading.Thread(target=lyrics_worker, daemon=True, name="lyrics-fetch").start()
 
+        url_str = str(meta.get("xesam:url") or "")
+        player_hint = self.spotify.active_player_hint
+
         def wp_worker() -> None:
-            if not art_url:
-                GLib.idle_add(self.set_target_palette, DEFAULT_STOPS)
+            if not art_url or is_non_music_video_url(url_str):
+                if not art_url:
+                    GLib.idle_add(self.set_target_palette, DEFAULT_STOPS)
                 return
             try:
-                time.sleep(0.15)
+                # Ignore brief browser hover previews before switching wallpapers or IDE themes.
+                delay = 1.2 if is_browser_player(player_hint) else 0.15
+                time.sleep(delay)
                 if self.current_track_key != track_key:
+                    return
+                if is_browser_player(player_hint) and not self.spotify.playing:
                     return
                 if art_url in self.art_cache:
                     raw, pastel, cover_lum = self.art_cache[art_url]

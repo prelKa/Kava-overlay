@@ -334,7 +334,12 @@ class TestLyricsParsing(unittest.TestCase):
 
     def test_extract_spotify_id_and_player_hint(self) -> None:
         from cava_overlay.lyrics_fetcher import _extract_spotify_id
-        from cava_overlay.mpris import normalize_mpris_artist_title, normalize_player_hint
+        from cava_overlay.mpris import (
+            is_browser_player,
+            is_non_music_video_url,
+            normalize_mpris_artist_title,
+            normalize_player_hint,
+        )
 
         self.assertEqual(_extract_spotify_id("/com/spotify/track/0zDfpVJpkzj9LTX3RGbG7W"), "0zDfpVJpkzj9LTX3RGbG7W")
         self.assertEqual(_extract_spotify_id("spotify:track:1234567890123456789012"), "1234567890123456789012")
@@ -342,6 +347,12 @@ class TestLyricsParsing(unittest.TestCase):
         self.assertEqual(normalize_player_hint("org.mpris.MediaPlayer2.spotify"), "spotify")
         self.assertEqual(normalize_player_hint("org.mpris.MediaPlayer2.chromium.instance12345"), "chromium")
         self.assertEqual(normalize_player_hint("org.mpris.MediaPlayer2.mpv"), "mpv")
+        self.assertTrue(is_browser_player("firefox"))
+        self.assertFalse(is_browser_player("spotify"))
+        self.assertTrue(is_non_music_video_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        self.assertTrue(is_non_music_video_url("https://youtu.be/dQw4w9WgXcQ"))
+        self.assertFalse(is_non_music_video_url("https://music.youtube.com/watch?v=RrtiLRRLlAM"))
+        self.assertFalse(is_non_music_video_url("https://open.spotify.com/track/0zDfpVJpkzj9LTX3RGbG7W"))
         self.assertEqual(
             normalize_mpris_artist_title("HAUNTED MOUND OFFICIAL ", "SEMATARY - SLAUGHTER HOUSE", "/org/mpris/MediaPlayer2/firefox"),
             ("SEMATARY", "SLAUGHTER HOUSE"),

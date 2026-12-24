@@ -15,6 +15,21 @@ from .config import MPRIS_PATH, MPRIS_PLAYER_IFACE, SPOTIFY_BUS, log
 
 MPRIS_PREFIX = "org.mpris.MediaPlayer2."
 _IGNORED_MPRIS = {"org.mpris.MediaPlayer2.playerctld"}
+_BROWSER_HINTS = {"firefox", "zen", "librewolf", "chromium", "chrome", "brave", "vivaldi", "edge", "opera"}
+_VIDEO_SITE_RE = re.compile(
+    r"^https?://(?:(?:www\.|m\.)?youtube\.com|(?:www\.)?youtu\.be|(?:www\.)?twitch\.tv|"
+    r"(?:www\.)?kick\.com|(?:www\.)?tiktok\.com|(?:www\.)?vimeo\.com|rutube\.ru|vkvideo\.ru)(?:/|$|\?)",
+    re.IGNORECASE,
+)
+
+
+def is_browser_player(player_hint: str) -> bool:
+    return (player_hint or "").lower().strip() in _BROWSER_HINTS
+
+
+def is_non_music_video_url(url: str) -> bool:
+    u = (url or "").strip()
+    return bool(u and _VIDEO_SITE_RE.match(u))
 
 
 def normalize_player_hint(bus_name: str) -> str:
