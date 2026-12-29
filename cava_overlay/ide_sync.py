@@ -115,22 +115,28 @@ def broadcast_eq(payload: dict) -> None:
     _enqueue_ws(json.dumps(payload), is_eq=True)
 
 
+def ensure_ws_server() -> None:
+    _start_ws_server()
+
+
 def _start_ws_server() -> None:
     global _WS_STARTED
     if _WS_STARTED:
         return
+
+    try:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 47891))
+        srv.listen(8)
+    except OSError as exc:
+        log.debug("Doki WS server bind failed: %s", exc)
+        return
     _WS_STARTED = True
 
     def serve() -> None:
-        try:
-            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            srv.bind(("127.0.0.1", 47891))
-            srv.listen(8)
-        except OSError as exc:
-            log.debug("Doki WS server bind failed: %s", exc)
-            return
         while True:
+            conn = None
             try:
                 conn, _ = srv.accept()
                 conn.settimeout(2.0)
@@ -155,8 +161,13 @@ def _start_ws_server() -> None:
                 conn.sendall(_ws_encode_text(_ide_prefs_payload()))
                 with _WS_LOCK:
                     _WS_CLIENTS.append(conn)
+                conn = None
             except Exception:
-                pass
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
 
     threading.Thread(target=serve, daemon=True, name="doki-ws-srv").start()
     threading.Thread(target=_ws_sender_loop, daemon=True, name="doki-ws-tx").start()

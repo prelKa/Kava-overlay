@@ -50,6 +50,7 @@ class LyricsResult:
     is_synced: bool = True
     is_word_synced: bool = False
     source: str = "none"
+    alternatives: list[LyricsResult] = field(default_factory=list, repr=False, compare=False)
 
     @property
     def times(self) -> list[float]:

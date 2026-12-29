@@ -10,6 +10,7 @@ from gi.repository import Gdk, GdkPixbuf, GLib, Pango
 from .config import APP_SETTINGS, DEFAULT_SETTINGS, WALLPAPER_DIR, ease_in_out_cubic
 from .i18n import get_lang, tr
 from .ide_sync import detect_ide_env
+from .ui_cairo import rounded_rect
 
 
 class SettingsPanel:
@@ -23,12 +24,7 @@ class SettingsPanel:
 
     @staticmethod
     def draw_rounded_rect(cr, x: float, y: float, w: float, h: float, r: float) -> None:
-        cr.new_sub_path()
-        cr.arc(x + r, y + r, r, math.pi, 1.5 * math.pi)
-        cr.arc(x + w - r, y + r, r, 1.5 * math.pi, 2.0 * math.pi)
-        cr.arc(x + w - r, y + h - r, r, 0.0, 0.5 * math.pi)
-        cr.arc(x + r, y + h - r, r, 0.5 * math.pi, math.pi)
-        cr.close_path()
+        rounded_rect(cr, x, y, w, h, r)
 
     def _draw_tabs(self, cr, x0: float, y: float, inner_w: float, sa: float, alpha: float) -> None:
         b = self.bar
@@ -305,12 +301,12 @@ class SettingsPanel:
         ty_cur, is_interactive, bx0 = y, tab_alpha > 0.5, x0 + slide_x
         if tab_name == "layout":
             r_c, g_c, b_c = b.accent_rgb
-            hov_ed = b._anim_val("hov_open_ed", 1.0 if b._hover_key == "open_ed" else 0.0)
+            hov_ed = b._anim_val("hov_open_ed", 1.0 if b._hover_key == "editor" else 0.0)
             btn_h = 34.0
-            cr.set_source_rgba(r_c, g_c, b_c, (0.22 + 0.12 * hov_ed) * tab_alpha)
+            cr.set_source_rgba(r_c, g_c, b_c, (0.22 + 0.14 * hov_ed) * tab_alpha)
             self.draw_rounded_rect(cr, bx0, ty_cur, inner_w, btn_h, 10.0)
             cr.fill()
-            cr.set_source_rgba(r_c, g_c, b_c, (0.52 + 0.28 * hov_ed) * tab_alpha)
+            cr.set_source_rgba(r_c, g_c, b_c, (0.52 + 0.32 * hov_ed) * tab_alpha)
             cr.set_line_width(1.2)
             self.draw_rounded_rect(cr, bx0, ty_cur, inner_w, btn_h, 10.0)
             cr.stroke()
@@ -338,17 +334,18 @@ class SettingsPanel:
             aw = (inner_w - gap * 2.0) / 3.0
             for ai, (pl, lbl) in enumerate((("themes", tr("themes")), ("font", tr("tab_font")), ("sync", tr("tab_sync")))):
                 ax = bx0 + ai * (aw + gap)
+                hov_q = b._anim_val(f"hov_q_{pl}", 1.0 if b._hover_key == pl else 0.0)
                 cr.set_source_rgba(0.03, 0.04, 0.07, 0.36 * tab_alpha)
                 self.draw_rounded_rect(cr, ax, ty_cur, aw, 26.0, 9.0)
                 cr.fill()
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.08 * tab_alpha)
+                cr.set_source_rgba(1.0, 1.0, 1.0, (0.08 + 0.08 * hov_q) * tab_alpha)
                 self.draw_rounded_rect(cr, ax, ty_cur, aw, 26.0, 9.0)
                 cr.fill()
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.18 * tab_alpha)
+                cr.set_source_rgba(1.0, 1.0, 1.0, (0.18 + 0.14 * hov_q) * tab_alpha)
                 cr.set_line_width(1.0)
                 self.draw_rounded_rect(cr, ax, ty_cur, aw, 26.0, 9.0)
                 cr.stroke()
-                b.renderer.draw_sub_text(cr, lbl, ax + aw * 0.5, ty_cur + 13.0, aw - 8.0, 0.92 * tab_alpha, b.meta_font_desc, (0.96, 0.97, 1.0))
+                b.renderer.draw_sub_text(cr, lbl, ax + aw * 0.5, ty_cur + 13.0, aw - 8.0, (0.88 + 0.08 * hov_q) * tab_alpha, b.meta_font_desc, (0.96, 0.97, 1.0))
                 if is_interactive:
                     b._setting_hitboxes.append(("layout_edit", (ax, ty_cur, aw, 26.0), pl))
             ty_cur += 34.0
@@ -467,30 +464,20 @@ class SettingsPanel:
         for ai, (kind, label) in enumerate(btns):
             ax = x0 + ai * (aw + gap)
             is_done = kind == "close_settings"
-            is_layout = kind == "layout_edit"
             hov_a = b._anim_val(f"hov_{kind}", 1.0 if b._hover_key == kind else 0.0)
             if is_done:
                 col_bg = (r_c, g_c, b_c, (0.22 + 0.10 * hov_a) * sa * alpha)
-            elif is_layout:
-                col_bg = (r_c, g_c, b_c, (0.14 + 0.10 * hov_a) * sa * alpha)
             else:
                 col_bg = (1.0, 1.0, 1.0, (0.09 + 0.07 * hov_a) * sa * alpha)
-            if not is_done:
                 cr.set_source_rgba(0.03, 0.04, 0.07, 0.36 * sa * alpha)
                 self.draw_rounded_rect(cr, ax, a_y, aw, 27.0, 9.0)
                 cr.fill()
             cr.set_source_rgba(*col_bg)
             self.draw_rounded_rect(cr, ax, a_y, aw, 27.0, 9.0)
             cr.fill()
-            if not is_layout:
-                cr.set_source_rgba(1.0, 1.0, 1.0, (0.14 + 0.10 * hov_a) * sa * alpha)
-                cr.set_line_width(1.0)
-                self.draw_rounded_rect(cr, ax, a_y, aw, 27.0, 9.0)
-                cr.stroke()
-            if is_layout:
-                cr.set_source_rgba(r_c, g_c, b_c, (0.35 + 0.25 * hov_a) * sa * alpha)
-                cr.set_line_width(1.0)
-                self.draw_rounded_rect(cr, ax, a_y, aw, 27.0, 9.0)
-                cr.stroke()
+            cr.set_source_rgba(1.0, 1.0, 1.0, (0.14 + 0.10 * hov_a) * sa * alpha)
+            cr.set_line_width(1.0)
+            self.draw_rounded_rect(cr, ax, a_y, aw, 27.0, 9.0)
+            cr.stroke()
             b.renderer.draw_sub_text(cr, label, ax + aw * 0.5, a_y + 13.5, aw - 6.0, 0.92 * sa * alpha, b.meta_font_desc, (0.96, 0.97, 1.0))
             b._setting_hitboxes.append((kind, (ax, a_y, aw, 27.0), None))

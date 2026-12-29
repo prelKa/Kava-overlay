@@ -16,6 +16,7 @@ from cava_overlay.lyrics_parser import (
     pick_lrclib_match,
     strip_corrupted_repeats,
     synthesize_words_for_line,
+    text_matches,
     timing_matches_reference,
 )
 
@@ -241,6 +242,10 @@ class TestLyricsParsing(unittest.TestCase):
         self.assertFalse(_meta_title_matches("Stay", "Stay Away"))
         self.assertTrue(_meta_title_matches("Mrs Magic (Strings Version)", "Mrs. Magic (Strings Version)"))
         self.assertTrue(_meta_title_matches("Children - Dream Version", "Children"))
+        self.assertFalse(_meta_title_matches("スライド", "スピカ"))
+        self.assertTrue(_meta_title_matches("スライド.", "スライド"))
+        self.assertTrue(text_matches("スライド.", "スライド"))
+        self.assertFalse(text_matches("スライド.", "オルガン。"))
 
     def test_word_sync_toggle_disables_spicy_and_word_lrc(self) -> None:
         old_val = APP_SETTINGS.get("use_lyricsplus", True)

@@ -317,11 +317,16 @@ class KaraokeRenderer:
         else:
             base_rgb = (0.95, 0.96, 0.99)
             sung_rgb = (
-                min(1.0, r_c * 0.10 + 0.90),
-                min(1.0, g_c * 0.10 + 0.90),
-                min(1.0, b_c * 0.10 + 0.90),
+                min(1.0, r_c * 0.14 + 0.88),
+                min(1.0, g_c * 0.14 + 0.88),
+                min(1.0, b_c * 0.14 + 0.88),
             )
             glow_k = max(0.0, float(APP_SETTINGS.get("glow_intensity", 1.0)))
+        bloom_rgb = (
+            min(1.0, r_c * 0.35 + 0.65),
+            min(1.0, g_c * 0.35 + 0.65),
+            min(1.0, b_c * 0.35 + 0.65),
+        )
         swell_k = max(0.0, float(APP_SETTINGS.get("word_swell", 0.06))) * 0.42
 
         if line_only:
@@ -472,7 +477,6 @@ class KaraokeRenderer:
             w_cx = wx + wg.ww * 0.5
 
             swell = (0.5 - 0.5 * math.cos(2.0 * math.pi * wp)) if is_active else 0.0
-            y_lift = 0.0
             sc = 1.0 + swell_k * swell
 
             bloom_a = 0.0
@@ -483,10 +487,9 @@ class KaraokeRenderer:
                     bloom_a = min(0.45, 0.14 * glow_k * alpha)
 
             cr.save()
-            if y_lift != 0.0 or (sc != 1.0 and swell > 0.002):
-                cr.translate(w_cx, cy + y_lift)
-                if sc != 1.0 and swell > 0.002:
-                    cr.scale(sc, sc)
+            if sc != 1.0 and swell > 0.002:
+                cr.translate(w_cx, cy)
+                cr.scale(sc, sc)
                 cr.translate(-w_cx, -cy)
 
             mx = wx - _PAD
@@ -498,7 +501,7 @@ class KaraokeRenderer:
 
             if wp >= 0.999:
                 if bloom_a > 0.015 and wg.glow_mask is not None:
-                    cr.set_source_rgba(1.0, 1.0, 1.0, bloom_a)
+                    cr.set_source_rgba(bloom_rgb[0], bloom_rgb[1], bloom_rgb[2], bloom_a)
                     cr.mask_surface(wg.glow_mask, mx, my)
                 cr.set_source_rgba(sung_rgb[0], sung_rgb[1], sung_rgb[2], alpha)
                 cr.mask_surface(wg.mask, mx, my)
@@ -516,7 +519,7 @@ class KaraokeRenderer:
                 scr.set_operator(cairo.OPERATOR_OVER)
 
                 if bloom_a > 0.015 and wg.glow_mask is not None:
-                    scr.set_source_rgba(1.0, 1.0, 1.0, bloom_a)
+                    scr.set_source_rgba(bloom_rgb[0], bloom_rgb[1], bloom_rgb[2], bloom_a)
                     scr.mask_surface(wg.glow_mask, 0, 0)
                 scr.set_source_rgba(sung_rgb[0], sung_rgb[1], sung_rgb[2], alpha)
                 scr.mask_surface(wg.mask, 0, 0)

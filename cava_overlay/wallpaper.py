@@ -15,7 +15,28 @@ from gi.repository import Gdk, GdkPixbuf
 from .config import DEFAULT_STOPS, WALLPAPER_DIR, WALLPAPER_INDEX, log
 
 
-def extract_palette(url: str, return_luma: bool = False):
+def _pixbuf_to_cover_surface(pixbuf, size: int = 72) -> cairo.ImageSurface | None:
+    try:
+        pw, ph = pixbuf.get_width(), pixbuf.get_height()
+        if pw <= 0 or ph <= 0:
+            return None
+        side = min(pw, ph)
+        ox = (pw - side) // 2
+        oy = (ph - side) // 2
+        cropped = pixbuf.new_subpixbuf(ox, oy, side, side) if (pw != ph) else pixbuf
+        thumb = cropped.scale_simple(size, size, GdkPixbuf.InterpType.BILINEAR)
+        if thumb is None:
+            return None
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+        cr = cairo.Context(surf)
+        Gdk.cairo_set_source_pixbuf(cr, thumb, 0, 0)
+        cr.paint()
+        return surf
+    except Exception:
+        return None
+
+
+def extract_palette(url: str, return_luma: bool = False, return_cover: bool = False):
     req = urllib.request.Request(url, headers={"User-Agent": "cava-overlay/2.0"})
     with urllib.request.urlopen(req, timeout=6) as resp:
         data = resp.read()
@@ -25,7 +46,11 @@ def extract_palette(url: str, return_luma: bool = False):
     loader.close()
     pixbuf = loader.get_pixbuf()
     if pixbuf is None:
+        if return_cover and return_luma:
+            return DEFAULT_STOPS, 0.35, None
         return (DEFAULT_STOPS, 0.35) if return_luma else DEFAULT_STOPS
+
+    cover_surf = _pixbuf_to_cover_surface(pixbuf, 72) if return_cover else None
 
     scaled = pixbuf.scale_simple(24, 24, GdkPixbuf.InterpType.BILINEAR)
     n_channels = scaled.get_n_channels()
@@ -51,6 +76,8 @@ def extract_palette(url: str, return_luma: bool = False):
 
     avg_lum = lum_sum / total_px
     if not buckets:
+        if return_cover and return_luma:
+            return DEFAULT_STOPS, avg_lum, cover_surf
         return (DEFAULT_STOPS, avg_lum) if return_luma else DEFAULT_STOPS
 
     chosen: list[tuple[float, float, float]] = []
@@ -68,6 +95,8 @@ def extract_palette(url: str, return_luma: bool = False):
         c0, c1 = chosen
         chosen = [c0, ((c0[0] + c1[0]) * 0.5, (c0[1] + c1[1]) * 0.5, (c0[2] + c1[2]) * 0.5), c1]
 
+    if return_cover and return_luma:
+        return chosen, avg_lum, cover_surf
     return (chosen, avg_lum) if return_luma else chosen
 
 
@@ -146,40 +175,54 @@ def pick_matching_wallpaper(raw_colors, recent_paths, cover_lum: float | None = 
     return random.choice(top if top else [pool[0][1]])
 
 
-def load_cover_surface(path: str, target_w: int, target_h: int) -> cairo.ImageSurface:
-    pb = GdkPixbuf.Pixbuf.new_from_file(path)
+def _scale_crop_pixbuf(pb: GdkPixbuf.Pixbuf, target_w: int, target_h: int) -> GdkPixbuf.Pixbuf:
     sw, sh = pb.get_width(), pb.get_height()
-    scale = max(target_w / sw, target_h / sh)
+    scale = max(target_w / max(1, sw), target_h / max(1, sh))
     nw, nh = max(1, int(round(sw * scale))), max(1, int(round(sh * scale)))
     scaled = pb.scale_simple(nw, nh, GdkPixbuf.InterpType.BILINEAR)
     x_off = max(0, (nw - target_w) // 2)
     y_off = max(0, (nh - target_h) // 2)
-    cropped = scaled.new_subpixbuf(x_off, y_off, min(target_w, nw), min(target_h, nh))
+    return scaled.new_subpixbuf(x_off, y_off, min(target_w, nw), min(target_h, nh))
 
-    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, target_w, target_h)
+
+def _pixbuf_to_surface(pb: GdkPixbuf.Pixbuf, w: int, h: int) -> cairo.ImageSurface:
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
     cr = cairo.Context(surf)
-    Gdk.cairo_set_source_pixbuf(cr, cropped, 0, 0)
+    Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0)
     cr.paint()
     return surf
+
+
+def load_cover_surface(path: str, target_w: int, target_h: int) -> cairo.ImageSurface:
+    pb = GdkPixbuf.Pixbuf.new_from_file(path)
+    cropped = _scale_crop_pixbuf(pb, target_w, target_h)
+    return _pixbuf_to_surface(cropped, target_w, target_h)
+
+
+def make_blurred_surface_from_pixbuf(cropped: GdkPixbuf.Pixbuf, target_w: int, target_h: int) -> cairo.ImageSurface:
+    """Create a tiny 1/20 downsampled surface covering the full screen for fast Cairo blur."""
+    bw = max(1, target_w // 20)
+    bh = max(1, target_h // 20)
+    tiny = cropped.scale_simple(bw, bh, GdkPixbuf.InterpType.BILINEAR)
+    return _pixbuf_to_surface(tiny, bw, bh)
 
 
 def make_blurred_top_surface(path: str, target_w: int, target_h: int, strip_h: int = 280) -> cairo.ImageSurface:
     pb = GdkPixbuf.Pixbuf.new_from_file(path)
-    sw, sh = pb.get_width(), pb.get_height()
-    scale = max(target_w / sw, target_h / sh)
-    nw, nh = max(1, int(round(sw * scale))), max(1, int(round(sh * scale)))
-    scaled = pb.scale_simple(nw, nh, GdkPixbuf.InterpType.BILINEAR)
-    x_off = max(0, (nw - target_w) // 2)
-    y_off = max(0, (nh - target_h) // 2)
-    top_pb = scaled.new_subpixbuf(x_off, y_off, min(target_w, nw), min(strip_h, nh))
+    cropped = _scale_crop_pixbuf(pb, target_w, target_h)
+    top_pb = cropped.new_subpixbuf(0, 0, min(target_w, cropped.get_width()), min(strip_h, cropped.get_height()))
     tiny = top_pb.scale_simple(max(1, target_w // 20), max(1, strip_h // 20), GdkPixbuf.InterpType.BILINEAR)
     blurred = tiny.scale_simple(target_w, strip_h, GdkPixbuf.InterpType.BILINEAR)
+    return _pixbuf_to_surface(blurred, target_w, strip_h)
 
-    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, target_w, strip_h)
-    cr = cairo.Context(surf)
-    Gdk.cairo_set_source_pixbuf(cr, blurred, 0, 0)
-    cr.paint()
-    return surf
+
+def load_wallpaper_surfaces(path: str, target_w: int, target_h: int) -> tuple[cairo.ImageSurface, cairo.ImageSurface]:
+    """Decode wallpaper once and return (full_cover_surface, tiny_full_blur_surface)."""
+    pb = GdkPixbuf.Pixbuf.new_from_file(path)
+    cropped = _scale_crop_pixbuf(pb, target_w, target_h)
+    cover = _pixbuf_to_surface(cropped, target_w, target_h)
+    blur = make_blurred_surface_from_pixbuf(cropped, target_w, target_h)
+    return cover, blur
 
 
 def apply_wallpaper(path: str) -> None:

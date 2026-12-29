@@ -8,11 +8,19 @@ import time
 import cairo
 from gi.repository import Gdk, GLib, Gtk, GtkLayerShell, Pango
 
-from .config import APP_SETTINGS, DEFAULT_SETTINGS, DEFAULT_STOPS, WALLPAPER_DIR, active_pill_geom, custom_pill_colors, ease_in_out_cubic, save_settings
+from .config import APP_SETTINGS, DEFAULT_SETTINGS, DEFAULT_STOPS, WALLPAPER_DIR, active_pill_geom, ease_in_out_cubic, replace_settings, save_settings
 from .lyrics_models import WordSpan
 from .karaoke import KaraokeRenderer
 from .i18n import tr
 from .settings_ui import SettingsPanel
+from .ui_cairo import draw_pill_surface, pill_ink_colors, rounded_rect
+
+
+def _fmt_time(sec: float) -> str:
+    s = max(0, int(round(sec)))
+    m, r = divmod(s, 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{r:02d}" if h else f"{m}:{r:02d}"
 
 
 class LyricsBar(Gtk.Window):
@@ -84,18 +92,37 @@ class LyricsBar(Gtk.Window):
         self._press_anim = 0.0
         self._pop_impulse = 0.0
         self._gear_rect = None
+        self._hover_gear = False
+        self._sync_drawer = False
+        self._sync_drawer_anim = 0.0
+        self._sync_btn_rect = None
+        self._hover_sync_btn = False
+        self._sync_hitboxes: list = []
+        self._hover_sync_act = None
+        self._prog_rect = None
+        self._hover_prog = False
+        self._drag_prog = False
+        self._prog_hover_x = 0.0
+        self._prog_hover_anim = 0.0
+        self._last_prog_seek_t = 0.0
+        self._hud_text = ""
+        self._hud_until = 0.0
         self._last_input_rect: tuple[int, int, int, int] = (0, 0, 0, 0)
         self._dirty = False
 
         self.is_instrumental = False
         self.lyrics_loading = False
         self.lyrics_missing = False
+        self.track_sync_ms = 0
+        self.auto_sync_ms = 0
+        self.alt_source_count = 0
         self.cur_pill_w = 140.0
         self.target_pill_w = 140.0
         self.cur_pill_rect = (0.0, 0.0, 0.0, 0.0)
         self.energy = 0.0
         self._last_energy = 0.0
         self.mini_bars = [0.0] * 5
+        self.cover_surf = None
         self.blur_surf = None
         self.mon_w = 1920
         self.accent_rgb = list(DEFAULT_STOPS[0])
@@ -130,6 +157,9 @@ class LyricsBar(Gtk.Window):
         self._win_h = self.COMPACT_H
         self._last_pill_scale = 1.0
         self._bottom_anchor = False
+        self._win_screen_x = (self.mon_w - self.WIDTH) * 0.5
+        self._win_screen_y = 48.0
+        self._margin_bottom = 0
         self._last_layout_key = None
         self._pointer_over = False
         self._last_interact_t = time.monotonic()
@@ -185,6 +215,9 @@ class LyricsBar(Gtk.Window):
             GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, 48)
             GtkLayerShell.set_margin(self, GtkLayerShell.Edge.BOTTOM, 0)
             GtkLayerShell.set_margin(self, GtkLayerShell.Edge.LEFT, 0)
+            self._win_screen_x = (self.mon_w - self.WIDTH) * 0.5
+            self._win_screen_y = 48.0
+            self._margin_bottom = 0
         elif bottom:
             cx = float(px) if px is not None else (self.mon_w * 0.5)
             margin_left = int(round(cx - self.WIDTH * 0.5))
@@ -196,6 +229,9 @@ class LyricsBar(Gtk.Window):
             GtkLayerShell.set_margin(self, GtkLayerShell.Edge.LEFT, margin_left)
             GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, 0)
             GtkLayerShell.set_margin(self, GtkLayerShell.Edge.BOTTOM, margin_bottom)
+            self._win_screen_x = float(margin_left)
+            self._margin_bottom = margin_bottom
+            self._win_screen_y = float(self.mon_h - margin_bottom - self._win_h)
         else:
             cx = float(px) if px is not None else (self.mon_w * 0.5)
             top_y = float(py) if py is not None else 54.0
@@ -207,6 +243,9 @@ class LyricsBar(Gtk.Window):
             GtkLayerShell.set_margin(self, GtkLayerShell.Edge.LEFT, margin_left)
             GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, margin_top)
             GtkLayerShell.set_margin(self, GtkLayerShell.Edge.BOTTOM, 0)
+            self._win_screen_x = float(margin_left)
+            self._margin_bottom = 0
+            self._win_screen_y = float(margin_top)
         self._last_input_rect = (-1, -1, -1, -1)
         self.mark_dirty()
 
@@ -223,6 +262,10 @@ class LyricsBar(Gtk.Window):
                 self._jelly_dragging = False
                 self._drag_slider = None
                 self._drag_kind = None
+                self._drag_prog = False
+                self._hover_prog = False
+                self._hover_sync_btn = False
+                self._hover_sync_act = None
                 self.mark_dirty()
         return False
 
@@ -275,6 +318,17 @@ class LyricsBar(Gtk.Window):
         self.mon_w = mon_w
         self._dirty = True
         return False
+
+    def set_cover_surface(self, surf) -> bool:
+        self.cover_surf = surf
+        self._dirty = True
+        return False
+
+    def show_hud_toast(self, text: str, duration: float = 1.6) -> None:
+        self._hud_text = str(text or "")
+        self._hud_until = time.monotonic() + duration
+        self._dirty = True
+        self.queue_draw()
 
     def _apply_slider_x(self, item, x: float) -> None:
         sx, sw, lo, hi, step, is_int, key = item
@@ -334,7 +388,43 @@ class LyricsBar(Gtk.Window):
         self.mark_dirty()
         return False
 
+    def _seek_from_prog_x(self, ex: float, force: bool = False) -> None:
+        if self.parent_overlay is None or self.track_duration <= 1.0:
+            return
+        px, _py, pw, _ph = self.cur_pill_rect
+        if pw <= 1.0:
+            return
+        frac = max(0.0, min(1.0, (ex - px) / pw))
+        self._prog_hover_x = ex
+        now_t = time.monotonic()
+        if force or (now_t - self._last_prog_seek_t) >= 0.06:
+            self._last_prog_seek_t = now_t
+            self.parent_overlay.seek_to_sec(frac * self.track_duration)
+        self.mark_dirty()
+
+    def _handle_sync_action(self, act: str) -> None:
+        po = self.parent_overlay
+        if po is None:
+            return
+        if act == "delta_-250":
+            po.nudge_track_sync(-250)
+        elif act == "delta_-50":
+            po.nudge_track_sync(-50)
+        elif act == "delta_+50":
+            po.nudge_track_sync(50)
+        elif act == "delta_+250":
+            po.nudge_track_sync(250)
+        elif act == "reset_sync":
+            po.set_track_sync_exact(0)
+        elif act == "make_global":
+            po.promote_track_sync_to_global()
+
     def on_release(self, _widget, event) -> bool:
+        if self._drag_prog:
+            ex, _ey = self._to_pill_coords(event.x, event.y)
+            self._drag_prog = False
+            self._seek_from_prog_x(ex, force=True)
+            return True
         if self._drag_slider is not None:
             save_settings(APP_SETTINGS, immediate=True)
         self._drag_slider = None
@@ -353,6 +443,7 @@ class LyricsBar(Gtk.Window):
                 self.expanded = not self.expanded
                 if not self.expanded:
                     self.settings_mode = False
+                    self._sync_drawer = False
             self.mark_dirty()
             return True
         self._holding = False
@@ -363,11 +454,15 @@ class LyricsBar(Gtk.Window):
         self._last_interact_t = time.monotonic()
         ex, ey = self._to_pill_coords(event.x, event.y)
         if not (event.state & Gdk.ModifierType.BUTTON1_MASK):
-            if self._jelly_dragging or self._drag_slider is not None or self._drag_kind is not None:
+            if self._jelly_dragging or self._drag_slider is not None or self._drag_kind is not None or self._drag_prog:
                 self._jelly_dragging = False
                 self._drag_slider = None
                 self._drag_kind = None
+                self._drag_prog = False
                 self.mark_dirty()
+        if self._drag_prog:
+            self._seek_from_prog_x(ex, force=False)
+            return True
         if self._jelly_dragging:
             dx = event.x - self._jelly_start[0]
             dy = event.y - self._jelly_start[1]
@@ -397,24 +492,69 @@ class LyricsBar(Gtk.Window):
                 self._hover_key = new_hover
                 self.mark_dirty()
         elif self.expanded and not self.settings_mode and self.settings_anim < 0.2:
+            new_gear = False
+            if self._gear_rect is not None:
+                gx, gy, gw, gh = self._gear_rect
+                new_gear = gx <= ex <= gx + gw and gy <= ey <= gy + gh
+            new_sbtn = False
+            if not new_gear and self._sync_btn_rect is not None:
+                sx, sy, sw, sh = self._sync_btn_rect
+                new_sbtn = sx <= ex <= sx + sw and sy <= ey <= sy + sh
+            new_prog = False
+            if not new_gear and not new_sbtn and self._prog_rect is not None and self.track_duration > 1.0:
+                prx, pry, prw, prh = self._prog_rect
+                if prx <= ex <= prx + prw and pry <= ey <= pry + prh:
+                    new_prog = True
+                    self._prog_hover_x = ex
+            new_sact = None
+            if not new_gear and not new_sbtn and not new_prog and self._sync_drawer:
+                for act, rect in self._sync_hitboxes:
+                    rx, ry, rw, rh = rect
+                    if rx <= ex <= rx + rw and ry <= ey <= ry + rh:
+                        new_sact = act
+                        break
             new_chover = None
-            for c_act, rect in self._ctrl_hitboxes:
-                rx, ry, rw, rh = rect
-                if rx <= ex <= rx + rw and ry <= ey <= ry + rh:
-                    new_chover = c_act
-                    break
+            if not new_gear and not new_sbtn and not new_prog and not self._sync_drawer:
+                for c_act, rect in self._ctrl_hitboxes:
+                    rx, ry, rw, rh = rect
+                    if rx <= ex <= rx + rw and ry <= ey <= ry + rh:
+                        new_chover = c_act
+                        break
             new_lhover = None
-            if new_chover is None:
+            if not new_gear and not new_sbtn and not new_prog and new_chover is None and new_sact is None:
                 for idx_s, rect, _lt in self._lyric_hitboxes:
                     rx, ry, rw, rh = rect
                     if rx <= ex <= rx + rw and ry <= ey <= ry + rh:
                         new_lhover = idx_s
                         break
-            if new_chover != self._hover_ctrl or new_lhover != self._hover_lyric_idx:
+            if (
+                new_chover != self._hover_ctrl
+                or new_lhover != self._hover_lyric_idx
+                or new_gear != self._hover_gear
+                or new_sbtn != self._hover_sync_btn
+                or new_prog != self._hover_prog
+                or new_sact != self._hover_sync_act
+                or new_prog
+            ):
+                self._hover_gear = new_gear
+                self._hover_sync_btn = new_sbtn
+                self._hover_prog = new_prog
+                self._hover_sync_act = new_sact
                 self._hover_ctrl = new_chover
                 self._hover_lyric_idx = new_lhover
                 self.mark_dirty()
-        elif self._hover_lyric_idx is not None or self._hover_ctrl is not None:
+        elif (
+            self._hover_lyric_idx is not None
+            or self._hover_ctrl is not None
+            or self._hover_gear
+            or self._hover_sync_btn
+            or self._hover_prog
+            or self._hover_sync_act is not None
+        ):
+            self._hover_gear = False
+            self._hover_sync_btn = False
+            self._hover_prog = False
+            self._hover_sync_act = None
             self._hover_lyric_idx = None
             self._hover_ctrl = None
             self.mark_dirty()
@@ -441,6 +581,8 @@ class LyricsBar(Gtk.Window):
         return True
 
     def on_click(self, _widget, event) -> bool:
+        if event.type != Gdk.EventType.BUTTON_PRESS:
+            return False
         self._last_interact_t = time.monotonic()
         if self.bar_open <= 0.2:
             return False
@@ -449,6 +591,7 @@ class LyricsBar(Gtk.Window):
             self.settings_mode = not self.settings_mode
             if self.settings_mode:
                 self.expanded = True
+                self._sync_drawer = False
             self.mark_dirty()
             return True
         if event.button == 1:
@@ -456,16 +599,37 @@ class LyricsBar(Gtk.Window):
                 gx, gy, gw, gh = self._gear_rect
                 if gx <= ex <= gx + gw and gy <= ey <= gy + gh:
                     self.settings_mode = not self.settings_mode
+                    if self.settings_mode:
+                        self._sync_drawer = False
+                    self.mark_dirty()
+                    return True
+            if self._sync_btn_rect is not None and self.expanded and not self.settings_mode:
+                sx, sy, sw, sh = self._sync_btn_rect
+                if sx <= ex <= sx + sw and sy <= ey <= sy + sh:
+                    self._sync_drawer = not self._sync_drawer
                     self.mark_dirty()
                     return True
             if self.expanded and not self.settings_mode and self.settings_anim < 0.2 and self.parent_overlay is not None:
-                for c_act, rect in self._ctrl_hitboxes:
-                    rx, ry, rw, rh = rect
-                    if rx <= ex <= rx + rw and ry <= ey <= ry + rh:
-                        self._ctrl_pulse[c_act] = 1.0
-                        self.parent_overlay.media_control(c_act)
-                        self.mark_dirty()
+                if self._prog_rect is not None and self.track_duration > 1.0:
+                    prx, pry, prw, prh = self._prog_rect
+                    if prx <= ex <= prx + prw and pry <= ey <= pry + prh:
+                        self._drag_prog = True
+                        self._seek_from_prog_x(ex, force=True)
                         return True
+                if self._sync_drawer:
+                    for act, rect in self._sync_hitboxes:
+                        rx, ry, rw, rh = rect
+                        if rx <= ex <= rx + rw and ry <= ey <= ry + rh:
+                            self._handle_sync_action(act)
+                            return True
+                else:
+                    for c_act, rect in self._ctrl_hitboxes:
+                        rx, ry, rw, rh = rect
+                        if rx <= ex <= rx + rw and ry <= ey <= ry + rh:
+                            self._ctrl_pulse[c_act] = 1.0
+                            self.parent_overlay.media_control(c_act)
+                            self.mark_dirty()
+                            return True
                 for _idx_s, rect, lt in self._lyric_hitboxes:
                     rx, ry, rw, rh = rect
                     if rx <= ex <= rx + rw and ry <= ey <= ry + rh and lt is not None:
@@ -535,8 +699,7 @@ class LyricsBar(Gtk.Window):
                             save_settings(APP_SETTINGS, immediate=True)
                             self.mark_dirty()
                         elif kind == "reset":
-                            APP_SETTINGS.clear()
-                            APP_SETTINGS.update(DEFAULT_SETTINGS)
+                            replace_settings(DEFAULT_SETTINGS)
                             save_settings(APP_SETTINGS, immediate=True)
                             if self.parent_overlay is not None:
                                 self.parent_overlay.apply_layout_live()
@@ -590,10 +753,22 @@ class LyricsBar(Gtk.Window):
         lyrics_loading: bool = False,
         lyrics_missing: bool = False,
         track_duration: float = 0.0,
+        track_sync_ms: int = 0,
+        auto_sync_ms: int = 0,
+        alt_source_count: int = 0,
     ) -> None:
         self.is_playing = is_playing
         self.now_pos = now_pos
         self.track_duration = max(0.0, float(track_duration or 0.0))
+        if (
+            track_sync_ms != self.track_sync_ms
+            or auto_sync_ms != self.auto_sync_ms
+            or alt_source_count != self.alt_source_count
+        ):
+            self.track_sync_ms = int(track_sync_ms)
+            self.auto_sync_ms = int(auto_sync_ms)
+            self.alt_source_count = int(alt_source_count)
+            self._dirty = True
         if lyrics_loading != self.lyrics_loading or lyrics_missing != self.lyrics_missing:
             self.lyrics_loading = lyrics_loading
             self.lyrics_missing = lyrics_missing
@@ -607,6 +782,7 @@ class LyricsBar(Gtk.Window):
         if not visible and self.expanded:
             self.expanded = False
             self.settings_mode = False
+            self._sync_drawer = False
             self._jelly_dragging = False
             self._dirty = True
         self.line_progress = max(0.0, min(1.0, progress))
@@ -665,7 +841,7 @@ class LyricsBar(Gtk.Window):
         _op, _rad, sc_p, _mw = active_pill_geom()
         sc_p = max(0.70, min(1.55, sc_p))
         if need_full:
-            target_h = max(self.FULL_H, int(math.ceil(y_off + 340.0 * sc_p + 28.0)))
+            target_h = max(self.FULL_H, int(math.ceil(y_off + 365.0 * sc_p + 28.0)))
         else:
             target_h = max(self.COMPACT_H, int(math.ceil(y_off + 58.0 * sc_p + 16.0)))
         if target_h != self._win_h:
@@ -725,6 +901,26 @@ class LyricsBar(Gtk.Window):
             changed = True
         else:
             self.settings_anim = target_set
+
+        target_sd = 1.0 if (self._sync_drawer and self.expanded and not self.settings_mode) else 0.0
+        if abs(target_sd - self._sync_drawer_anim) > 0.005:
+            self._sync_drawer_anim += (target_sd - self._sync_drawer_anim) * 0.20
+            changed = True
+        else:
+            self._sync_drawer_anim = target_sd
+
+        target_ph = 1.0 if (self._hover_prog or self._drag_prog) else 0.0
+        if abs(target_ph - self._prog_hover_anim) > 0.005:
+            self._prog_hover_anim += (target_ph - self._prog_hover_anim) * 0.24
+            changed = True
+        else:
+            self._prog_hover_anim = target_ph
+
+        if self._hud_text and now_t < self._hud_until + 0.35:
+            changed = True
+        elif self._hud_text and now_t >= self._hud_until + 0.35:
+            self._hud_text = ""
+            changed = True
 
         tab_map = {"layout": 0.0, "wp": 1.0, "ide": 2.0}
         target_tab = tab_map.get(self._settings_tab, 0.0)
@@ -906,24 +1102,45 @@ class LyricsBar(Gtk.Window):
         label = tr("searching_lyrics") if self.lyrics_loading else tr("no_lyrics")
         self.renderer.draw_sub_text(cr, label, cx, cy + 40.0, 220.0, 0.58 * alpha, self.meta_font_desc, fg_rgb)
 
-    def _draw_media_controls(self, cr, cx: float, pill_y: float, pill_h: float, exp_a: float, alpha: float) -> None:
-        a = exp_a * alpha
+    def _draw_media_controls(
+        self,
+        cr,
+        pill_x: float,
+        pill_w: float,
+        cx: float,
+        pill_y: float,
+        pill_h: float,
+        exp_a: float,
+        alpha: float,
+        fg_rgb: tuple[float, float, float],
+    ) -> None:
+        a = exp_a * alpha * (1.0 - self._sync_drawer_anim)
         if a <= 0.02:
             return
         r_c, g_c, b_c = self.accent_rgb
-        ctrl_y = pill_y + pill_h - 21.0
+        ctrl_y = pill_y + pill_h - 24.0
         play_k = self._anim_val("ctrl_playing", 1.0 if self.is_playing else 0.0)
 
-        div_w = 156.0
+        div_w = 186.0
         div = cairo.LinearGradient(cx - div_w * 0.5, ctrl_y - 17.0, cx + div_w * 0.5, ctrl_y - 17.0)
-        div.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.0)
-        div.add_color_stop_rgba(0.5, 1.0, 1.0, 1.0, 0.14 * a)
-        div.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0)
+        div.add_color_stop_rgba(0.0, fg_rgb[0], fg_rgb[1], fg_rgb[2], 0.0)
+        div.add_color_stop_rgba(0.5, fg_rgb[0], fg_rgb[1], fg_rgb[2], 0.14 * a)
+        div.add_color_stop_rgba(1.0, fg_rgb[0], fg_rgb[1], fg_rgb[2], 0.0)
         cr.set_source(div)
         cr.set_line_width(1.0)
         cr.move_to(cx - div_w * 0.5, ctrl_y - 17.0)
         cr.line_to(cx + div_w * 0.5, ctrl_y - 17.0)
         cr.stroke()
+
+        if self.track_duration > 1.0 and pill_w >= 260.0:
+            cur_s = _fmt_time(min(self.track_duration, max(0.0, self.now_pos)))
+            tot_s = _fmt_time(self.track_duration)
+            self.renderer.draw_sub_text(
+                cr, cur_s, pill_x + 20.0, ctrl_y, 54.0, 0.56 * a, self.meta_font_desc, fg_rgb, Pango.Alignment.LEFT
+            )
+            self.renderer.draw_sub_text(
+                cr, tot_s, pill_x + pill_w - 44.0, ctrl_y, 52.0, 0.50 * a, self.meta_font_desc, fg_rgb, Pango.Alignment.CENTER
+            )
 
         draw_rr = self.settings_panel.draw_rounded_rect
         for act, bx, rad in (("prev", cx - 50.0, 14.0), ("play_pause", cx, 16.0), ("next", cx + 50.0, 14.0)):
@@ -937,21 +1154,28 @@ class LyricsBar(Gtk.Window):
             cr.translate(bx + nudge_x, ctrl_y)
             cr.scale(sc, sc)
             if act == "play_pause":
-                cr.set_source_rgba(r_c * 0.65 + 0.35, g_c * 0.65 + 0.35, b_c * 0.65 + 0.35, (0.14 + 0.16 * hov + 0.14 * pulse) * a)
+                aura_r = rad + 6.0 + min(6.0, self.energy * 10.0)
+                aura = cairo.RadialGradient(0.0, 0.0, rad * 0.5, 0.0, 0.0, aura_r)
+                aura.add_color_stop_rgba(0.0, r_c, g_c, b_c, (0.18 + 0.16 * hov + min(0.16, self.energy * 0.22)) * a)
+                aura.add_color_stop_rgba(1.0, r_c, g_c, b_c, 0.0)
+                cr.set_source(aura)
+                cr.arc(0.0, 0.0, aura_r, 0.0, math.pi * 2.0)
+                cr.fill()
+                cr.set_source_rgba(r_c * 0.65 + 0.35, g_c * 0.65 + 0.35, b_c * 0.65 + 0.35, (0.16 + 0.18 * hov + 0.14 * pulse) * a)
                 cr.arc(0.0, 0.0, rad, 0.0, math.pi * 2.0)
                 cr.fill()
-                cr.set_source_rgba(1.0, 1.0, 1.0, (0.18 + 0.22 * hov) * a)
+                cr.set_source_rgba(fg_rgb[0], fg_rgb[1], fg_rgb[2], (0.20 + 0.24 * hov) * a)
                 cr.set_line_width(1.0)
                 cr.arc(0.0, 0.0, rad, 0.0, math.pi * 2.0)
                 cr.stroke()
             elif hov > 0.01 or pulse > 0.01:
-                cr.set_source_rgba(1.0, 1.0, 1.0, (0.11 * hov + 0.12 * pulse) * a)
+                cr.set_source_rgba(fg_rgb[0], fg_rgb[1], fg_rgb[2], (0.11 * hov + 0.12 * pulse) * a)
                 cr.arc(0.0, 0.0, rad, 0.0, math.pi * 2.0)
                 cr.fill()
 
             fg_a = (0.76 + 0.24 * hov if act != "play_pause" else 0.92 + 0.08 * hov) * a
             if act == "prev":
-                cr.set_source_rgba(0.95, 0.96, 1.0, fg_a)
+                cr.set_source_rgba(fg_rgb[0], fg_rgb[1], fg_rgb[2], fg_a)
                 draw_rr(cr, -6.2, -5.0, 2.0, 10.0, 0.9)
                 cr.fill()
                 cr.move_to(-3.2, 0.0)
@@ -960,7 +1184,7 @@ class LyricsBar(Gtk.Window):
                 cr.close_path()
                 cr.fill()
             elif act == "next":
-                cr.set_source_rgba(0.95, 0.96, 1.0, fg_a)
+                cr.set_source_rgba(fg_rgb[0], fg_rgb[1], fg_rgb[2], fg_a)
                 cr.move_to(3.2, 0.0)
                 cr.line_to(-5.2, -5.2)
                 cr.line_to(-5.2, 5.2)
@@ -972,7 +1196,7 @@ class LyricsBar(Gtk.Window):
                 if play_k > 0.02:
                     cr.save()
                     cr.scale(0.65 + 0.35 * play_k, 0.65 + 0.35 * play_k)
-                    cr.set_source_rgba(0.98, 0.99, 1.0, fg_a * play_k)
+                    cr.set_source_rgba(fg_rgb[0], fg_rgb[1], fg_rgb[2], fg_a * play_k)
                     draw_rr(cr, -4.4, -5.4, 3.0, 10.8, 1.2)
                     cr.fill()
                     draw_rr(cr, 1.4, -5.4, 3.0, 10.8, 1.2)
@@ -982,7 +1206,7 @@ class LyricsBar(Gtk.Window):
                     pk_inv = 1.0 - play_k
                     cr.save()
                     cr.scale(0.65 + 0.35 * pk_inv, 0.65 + 0.35 * pk_inv)
-                    cr.set_source_rgba(0.98, 0.99, 1.0, fg_a * pk_inv)
+                    cr.set_source_rgba(fg_rgb[0], fg_rgb[1], fg_rgb[2], fg_a * pk_inv)
                     cr.move_to(-3.4, -5.8)
                     cr.line_to(5.8, 0.0)
                     cr.line_to(-3.4, 5.8)
@@ -990,6 +1214,86 @@ class LyricsBar(Gtk.Window):
                     cr.fill()
                     cr.restore()
             cr.restore()
+
+    def _draw_sync_drawer(
+        self,
+        cr,
+        pill_x: float,
+        pill_w: float,
+        pill_y: float,
+        pill_h: float,
+        exp_a: float,
+        alpha: float,
+        fg_rgb: tuple[float, float, float],
+    ) -> None:
+        self._sync_hitboxes = []
+        a = exp_a * alpha * self._sync_drawer_anim
+        if a <= 0.02:
+            return
+        r_c, g_c, b_c = self.accent_rgb
+        bx0 = pill_x + 20.0
+        inner_w = max(240.0, pill_w - 40.0)
+        y1 = pill_y + pill_h - 36.0
+
+        div_w = min(280.0, inner_w)
+        dx0 = pill_x + (pill_w - div_w) * 0.5
+        div = cairo.LinearGradient(dx0, y1 - 8.0, dx0 + div_w, y1 - 8.0)
+        div.add_color_stop_rgba(0.0, fg_rgb[0], fg_rgb[1], fg_rgb[2], 0.0)
+        div.add_color_stop_rgba(0.5, fg_rgb[0], fg_rgb[1], fg_rgb[2], 0.14 * a)
+        div.add_color_stop_rgba(1.0, fg_rgb[0], fg_rgb[1], fg_rgb[2], 0.0)
+        cr.set_source(div)
+        cr.set_line_width(1.0)
+        cr.move_to(dx0, y1 - 8.0)
+        cr.line_to(dx0 + div_w, y1 - 8.0)
+        cr.stroke()
+
+        ms_u = tr("ms_unit")
+        if self.track_sync_ms != 0:
+            center_lbl = f"{self.track_sync_ms:+d} {ms_u}"
+        elif abs(self.auto_sync_ms) >= 35:
+            center_lbl = f"{tr('src_auto')} {self.auto_sync_ms:+d}"
+        else:
+            center_lbl = f"0 {ms_u}"
+
+        gap = 5.0
+        row1_specs = [
+            ("delta_-250", "−250", 0.72),
+            ("delta_-50", "−50", 0.66),
+            ("status", center_lbl, 1.30),
+            ("delta_+50", "+50", 0.66),
+            ("delta_+250", "+250", 0.72),
+            ("reset_sync", "0", 0.52),
+            ("make_global", tr("apply_global_sync"), 0.96),
+        ]
+        tot_w1 = sum(w for _, _, w in row1_specs)
+        avail1 = inner_w - gap * (len(row1_specs) - 1)
+        cx_cur = bx0
+        for act, lbl, weight in row1_specs:
+            cw = avail1 * (weight / tot_w1)
+            is_stat = act == "status"
+            hov = self._anim_val(f"hov_sy_{act}", 1.0 if self._hover_sync_act == act else 0.0)
+            if is_stat:
+                cr.set_source_rgba(r_c, g_c, b_c, 0.14 * a)
+                rounded_rect(cr, cx_cur, y1, cw, 24.0, 7.5)
+                cr.fill()
+                cr.set_source_rgba(r_c, g_c, b_c, 0.30 * a)
+                cr.set_line_width(1.0)
+                rounded_rect(cr, cx_cur, y1, cw, 24.0, 7.5)
+                cr.stroke()
+            else:
+                cr.set_source_rgba(fg_rgb[0], fg_rgb[1], fg_rgb[2], (0.06 + 0.08 * hov) * a)
+                rounded_rect(cr, cx_cur, y1, cw, 24.0, 7.5)
+                cr.fill()
+                if hov > 0.02:
+                    cr.set_source_rgba(fg_rgb[0], fg_rgb[1], fg_rgb[2], 0.16 * hov * a)
+                    cr.set_line_width(1.0)
+                    rounded_rect(cr, cx_cur, y1, cw, 24.0, 7.5)
+                    cr.stroke()
+                self._sync_hitboxes.append((act, (cx_cur, y1, cw, 24.0)))
+            self.renderer.draw_sub_text(
+                cr, lbl, cx_cur + cw * 0.5, y1 + 12.0, cw - 6.0, (0.94 if is_stat else (0.78 + 0.18 * hov)) * a, self.meta_font_desc, fg_rgb
+            )
+            cx_cur += cw + gap
 
     def _sync_fonts(self) -> None:
         fam = str(APP_SETTINGS.get("font_family") or "").strip() or "Adwaita Sans"
@@ -1005,6 +1309,235 @@ class LyricsBar(Gtk.Window):
         self.bg_font_desc = Pango.FontDescription(f"{fam} Medium Italic {max(8.0, base - 1.5):g}")
         self.meta_font_desc = Pango.FontDescription("Adwaita Sans Medium 9.5")
 
+    def _draw_expanded_context(
+        self,
+        cr,
+        pill_x: float,
+        pill_y: float,
+        pill_w: float,
+        pill_h: float,
+        cx: float,
+        cy: float,
+        exp: float,
+        lp: float,
+        alpha: float,
+        fg_rgb: tuple[float, float, float],
+        use_dark_ink: bool,
+    ) -> None:
+        exp_a = exp * (1.0 - self.settings_anim)
+        r_c, g_c, b_c = self.accent_rgb
+        has_cov = self.cover_surf is not None
+        cov_pad = 36.0 if has_cov else 0.0
+        right_pad = 68.0
+        exp_tw = max(140.0, pill_w - right_pad - max(32.0, cov_pad + 20.0))
+        hdr_cx = pill_x + (16.0 + cov_pad if has_cov else right_pad * 0.5) + exp_tw * 0.5
+        if not has_cov:
+            hdr_cx = cx
+            exp_tw = max(140.0, pill_w - 148.0)
+        bg_push = 16.0 * self.bg_anim
+
+        if has_cov:
+            cov_sz = 28.0
+            cov_x = pill_x + 16.0
+            cov_y = pill_y + 7.0
+            cov_aura = cairo.RadialGradient(cov_x + cov_sz * 0.5, cov_y + cov_sz * 0.5, 4.0, cov_x + cov_sz * 0.5, cov_y + cov_sz * 0.5, 38.0)
+            cov_aura.add_color_stop_rgba(0.0, r_c, g_c, b_c, 0.22 * exp_a * alpha)
+            cov_aura.add_color_stop_rgba(1.0, r_c, g_c, b_c, 0.0)
+            cr.set_source(cov_aura)
+            cr.arc(cov_x + cov_sz * 0.5, cov_y + cov_sz * 0.5, 38.0, 0.0, math.pi * 2.0)
+            cr.fill()
+            cr.save()
+            rounded_rect(cr, cov_x, cov_y, cov_sz, cov_sz, 7.0)
+            cr.clip_preserve()
+            cw = self.cover_surf.get_width() or 72
+            ch = self.cover_surf.get_height() or 72
+            cr.translate(cov_x, cov_y)
+            cr.scale(cov_sz / cw, cov_sz / ch)
+            cr.set_source_surface(self.cover_surf, 0.0, 0.0)
+            cr.paint_with_alpha(0.95 * exp_a * alpha)
+            cr.restore()
+            cr.set_source_rgba(fg_rgb[0], fg_rgb[1], fg_rgb[2], 0.24 * exp_a * alpha)
+            cr.set_line_width(1.0)
+            rounded_rect(cr, cov_x, cov_y, cov_sz, cov_sz, 7.0)
+            cr.stroke()
+
+        header = self.track_label
+        if header and self.source_label:
+            header = f"{header}  ·  {self.source_label}"
+        tl_col = fg_rgb if use_dark_ink else (r_c * 0.5 + 0.48, g_c * 0.5 + 0.48, b_c * 0.5 + 0.48)
+        tl_base_a = (0.68 if use_dark_ink else 0.80) * exp_a * alpha
+        if self._track_fade < 0.999 and self._prev_track_label:
+            prev_h = self._prev_track_label
+            if self._prev_source_label:
+                prev_h = f"{prev_h}  ·  {self._prev_source_label}"
+            self.renderer.draw_sub_text(
+                cr, prev_h, hdr_cx, pill_y + 20.0 - 3.0 * self._track_fade, exp_tw, tl_base_a * (1.0 - self._track_fade), self.meta_font_desc, tl_col
+            )
+        if header:
+            self.renderer.draw_sub_text(
+                cr, header, hdr_cx, pill_y + 20.0 + 3.0 * (1.0 - self._track_fade), exp_tw, tl_base_a * self._track_fade, self.meta_font_desc, tl_col
+            )
+
+        sx, sy = pill_x + pill_w - 62.0, pill_y + 10.0
+        scx, scy = sx + 10.0, sy + 10.0
+        self._sync_btn_rect = (scx - 15.0, scy - 15.0, 30.0, 30.0)
+        sb_hov = self._anim_val("hov_sync_btn", 1.0 if self._hover_sync_btn else 0.0)
+        sb_on = self._sync_drawer_anim
+        has_off = (self.track_sync_ms != 0) or (abs(self.auto_sync_ms) >= 35)
+        if max(sb_hov, sb_on) > 0.02:
+            cr.set_source_rgba(
+                r_c if sb_on > 0.2 else fg_rgb[0],
+                g_c if sb_on > 0.2 else fg_rgb[1],
+                b_c if sb_on > 0.2 else fg_rgb[2],
+                (0.14 * sb_hov + 0.16 * sb_on) * exp_a * alpha,
+            )
+            cr.arc(scx, scy, 13.0, 0.0, math.pi * 2.0)
+            cr.fill()
+        cr.save()
+        cr.translate(scx, scy)
+        cr.rotate(sb_on * (math.pi * 0.35) + 0.25 * sb_hov)
+        ic_col = (r_c, g_c, b_c) if (sb_on > 0.25 or has_off) else fg_rgb
+        cr.set_source_rgba(ic_col[0], ic_col[1], ic_col[2], (0.58 + 0.36 * max(sb_hov, sb_on)) * exp_a * alpha)
+        cr.set_line_width(1.35)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        for a0, a1 in ((0.35, math.pi - 0.15), (math.pi + 0.35, 2.0 * math.pi - 0.15)):
+            cr.new_sub_path()
+            cr.arc(0.0, 0.0, 5.4, a0, a1)
+            cr.stroke()
+            tip_x = math.cos(a1) * 5.4
+            tip_y = math.sin(a1) * 5.4
+            tx_in = math.cos(a1) * 3.1
+            ty_in = math.sin(a1) * 3.1
+            tx_bak = math.cos(a1 - 0.38) * 7.2
+            ty_bak = math.sin(a1 - 0.38) * 7.2
+            cr.move_to(tx_in, ty_in)
+            cr.line_to(tip_x, tip_y)
+            cr.line_to(tx_bak, ty_bak)
+            cr.stroke()
+        cr.restore()
+        if has_off and sb_on < 0.5:
+            cr.set_source_rgba(r_c, g_c, b_c, 0.90 * (1.0 - sb_on) * exp_a * alpha)
+            cr.arc(scx + 6.8, scy - 6.2, 2.0, 0.0, math.pi * 2.0)
+            cr.fill()
+
+        gx, gy = pill_x + pill_w - 31.0, pill_y + 10.0
+        gcx, gcy = gx + 10.0, gy + 10.0
+        self._gear_rect = (gcx - 15.0, gcy - 15.0, 30.0, 30.0)
+        gear_hov = self._anim_val("hov_gear", 1.0 if self._hover_gear else 0.0)
+        if gear_hov > 0.02:
+            cr.set_source_rgba(fg_rgb[0], fg_rgb[1], fg_rgb[2], 0.14 * gear_hov * exp_a * alpha)
+            cr.arc(gcx, gcy, 13.0, 0.0, math.pi * 2.0)
+            cr.fill()
+        cr.save()
+        cr.translate(gcx, gcy)
+        cr.rotate(0.45 * gear_hov)
+        cr.set_source_rgba(fg_rgb[0], fg_rgb[1], fg_rgb[2], (0.58 + 0.34 * gear_hov) * exp_a * alpha)
+        cr.set_line_width(1.35)
+        for ti in range(6):
+            ang = ti * (math.pi / 3.0)
+            cr.move_to(math.cos(ang) * 4.2, math.sin(ang) * 4.2)
+            cr.line_to(math.cos(ang) * 6.2, math.sin(ang) * 6.2)
+        cr.stroke()
+        cr.arc(0.0, 0.0, 3.6, 0.0, math.pi * 2.0)
+        cr.stroke()
+        cr.restore()
+
+        scroll_dy = self._scroll_y
+        p2 = self.prev_lines[0] if len(self.prev_lines) > 1 else ""
+        p1 = self.prev_lines[1] if len(self.prev_lines) > 1 else self.prev_line
+        ctx_slots = [
+            (0, p2, cy - 62.0 + scroll_dy, (0.55 - 0.20 * lp), 0.88 - 0.04 * lp),
+            (1, p1, cy - 31.0 + scroll_dy, (0.95 - 0.40 * lp), 1.01 - 0.13 * lp),
+            (2, self.next_lines[0] if len(self.next_lines) > 0 else "", cy + 31.0 + bg_push + scroll_dy, (0.36 + 0.24 * lp), 0.84 + 0.04 * lp),
+            (3, self.next_lines[1] if len(self.next_lines) > 1 else "", cy + 62.0 + bg_push + scroll_dy, (0.20 + 0.20 * lp), 0.82 + 0.02 * lp),
+            (4, self.next_lines[2] if len(self.next_lines) > 2 else "", cy + 93.0 + bg_push + scroll_dy, 0.24 * lp, 0.82),
+        ]
+        can_pick = (1.0 - self.settings_anim) > 0.5 and exp > 0.5
+        bot_limit = pill_y + pill_h - 42.0
+        ctx_tw = pill_w - 58.0
+        for slot_i, ltxt, ly, la, lsc in ctx_slots:
+            if not ltxt:
+                continue
+            top_d = max(0.0, min(1.0, (ly - (pill_y + 34.0)) / 24.0))
+            bot_d = max(0.0, min(1.0, (bot_limit - ly) / 24.0))
+            edge_fade = min(top_d, bot_d)
+            if edge_fade <= 0.01:
+                continue
+            lt = self._line_times[slot_i] if slot_i < len(self._line_times) else None
+            is_hov = can_pick and (self._hover_lyric_idx == slot_i) and (lt is not None)
+            if is_hov:
+                cr.set_source_rgba(fg_rgb[0], fg_rgb[1], fg_rgb[2], 0.09 * exp_a * alpha * edge_fade)
+                rounded_rect(cr, pill_x + 18.0, ly - 13.0, pill_w - 36.0, 26.0, 8.0)
+                cr.fill()
+            self.renderer.draw_sub_text(
+                cr, ltxt, cx, ly, ctx_tw, min(0.98, la * edge_fade + (0.28 if is_hov else 0.0)) * exp_a * alpha, self.exp_font_desc, fg_rgb, scale=lsc
+            )
+            if is_hov and lt is not None:
+                self.renderer.draw_sub_text(
+                    cr, _fmt_time(lt), pill_x + pill_w - 40.0, ly, 38.0, 0.68 * exp_a * alpha * edge_fade, self.meta_font_desc, fg_rgb
+                )
+            if can_pick and lt is not None:
+                self._lyric_hitboxes.append((slot_i, (pill_x + 18.0, ly - 13.0, pill_w - 36.0, 26.0), lt))
+
+    def _draw_progress_bar(
+        self,
+        cr,
+        pill_x: float,
+        pill_y: float,
+        pill_w: float,
+        pill_h: float,
+        pill_r: float,
+        exp_ctrl_a: float,
+        alpha: float,
+        fg_rgb: tuple[float, float, float],
+    ) -> None:
+        if self.track_duration <= 1.0:
+            self._prog_rect = None
+            return
+        r_c, g_c, b_c = self.accent_rgb
+        s0, s1, s2 = (self.stops + [self.accent_rgb] * 3)[:3]
+        prog_t = max(0.0, min(1.0, self.now_pos / self.track_duration))
+        self._prog_rect = (pill_x + 4.0, pill_y + pill_h - 14.0, pill_w - 8.0, 14.0)
+        hov_p = self._prog_hover_anim
+        cr.save()
+        rounded_rect(cr, pill_x, pill_y, pill_w, pill_h, pill_r)
+        cr.clip()
+        bar_h = 2.5 + 2.2 * hov_p
+        bar_y = pill_y + pill_h - bar_h
+        cr.set_source_rgba(fg_rgb[0], fg_rgb[1], fg_rgb[2], (0.10 + 0.08 * hov_p) * exp_ctrl_a * alpha)
+        cr.rectangle(pill_x, bar_y, pill_w, bar_h)
+        cr.fill()
+        if prog_t > 0.001:
+            fill_w = pill_w * prog_t
+            pg = cairo.LinearGradient(pill_x, 0.0, pill_x + pill_w, 0.0)
+            pg.add_color_stop_rgba(0.0, min(1.0, s0[0] + 0.14), min(1.0, s0[1] + 0.14), min(1.0, s0[2] + 0.14), 0.86 * exp_ctrl_a * alpha)
+            pg.add_color_stop_rgba(0.5, min(1.0, s1[0] + 0.14), min(1.0, s1[1] + 0.14), min(1.0, s1[2] + 0.14), 0.90 * exp_ctrl_a * alpha)
+            pg.add_color_stop_rgba(1.0, min(1.0, s2[0] + 0.16), min(1.0, s2[1] + 0.16), min(1.0, s2[2] + 0.16), 0.94 * exp_ctrl_a * alpha)
+            cr.set_source(pg)
+            cr.rectangle(pill_x, bar_y, fill_w, bar_h)
+            cr.fill()
+            if hov_p > 0.05:
+                hx = pill_x + fill_w
+                hg = cairo.RadialGradient(hx, bar_y + bar_h * 0.5, 0.5, hx, bar_y + bar_h * 0.5, 9.0 * hov_p)
+                hg.add_color_stop_rgba(0.0, r_c, g_c, b_c, 0.45 * hov_p * exp_ctrl_a * alpha)
+                hg.add_color_stop_rgba(1.0, r_c, g_c, b_c, 0.0)
+                cr.set_source(hg)
+                cr.arc(hx, bar_y + bar_h * 0.5, 9.0 * hov_p, 0.0, math.pi * 2.0)
+                cr.fill()
+                cr.set_source_rgba(0.98, 0.99, 1.0, 0.95 * hov_p * exp_ctrl_a * alpha)
+                cr.arc(hx, bar_y + bar_h * 0.5, 3.6 * hov_p, 0.0, math.pi * 2.0)
+                cr.fill()
+        cr.restore()
+        if hov_p > 0.08:
+            hx_clamped = max(pill_x + 24.0, min(pill_x + pill_w - 24.0, self._prog_hover_x or (pill_x + pill_w * prog_t)))
+            frac_h = max(0.0, min(1.0, (hx_clamped - pill_x) / max(1.0, pill_w)))
+            tip = _fmt_time(frac_h * self.track_duration)
+            ty = pill_y + pill_h - 12.0
+            cr.set_source_rgba(0.05, 0.06, 0.09, 0.82 * hov_p * exp_ctrl_a * alpha)
+            rounded_rect(cr, hx_clamped - 19.0, ty - 7.0, 38.0, 14.0, 5.0)
+            cr.fill()
+            self.renderer.draw_sub_text(cr, tip, hx_clamped, ty, 34.0, 0.96 * hov_p * exp_ctrl_a * alpha, self.meta_font_desc, (0.98, 0.99, 1.0), scale=0.90)
+
     def on_draw(self, widget, cr) -> bool:
         cr.save()
         cr.set_operator(cairo.OPERATOR_CLEAR)
@@ -1016,8 +1549,17 @@ class LyricsBar(Gtk.Window):
 
         self._sync_fonts()
         w = widget.get_allocated_width()
+        win_h = widget.get_allocated_height()
         exp = ease_in_out_cubic(self.expand_anim)
         max_tw = w - 80
+
+        now_hud = time.monotonic()
+        hud_a = 0.0
+        if self._hud_text:
+            if now_hud < self._hud_until:
+                hud_a = 1.0
+            else:
+                hud_a = max(0.0, 1.0 - (now_hud - self._hud_until) / 0.32)
 
         p_op_cfg, p_rad_cfg, p_sc_cfg, p_mw_cfg = active_pill_geom()
         max_pw = max(400.0, p_mw_cfg)
@@ -1026,12 +1568,12 @@ class LyricsBar(Gtk.Window):
         elif exp > 0.05:
             target_pw = min(w - 32, max_pw, 560.0)
         elif self.is_instrumental or not self.cur_line:
-            target_pw = 96.0
+            target_pw = 96.0 + (78.0 * hud_a)
         else:
             tw = self.renderer.measure_text(cr, self.cur_line, self.font_desc, max_tw)
             if self.cur_bg:
                 tw = max(tw, self.renderer.measure_text(cr, self.cur_bg, self.bg_font_desc, max_tw))
-            target_pw = max(210.0, min(w - 24, max_pw, tw + 78.0))
+            target_pw = max(210.0, min(w - 24, max_pw, tw + 78.0 + 74.0 * hud_a))
 
         self.target_pill_w = target_pw
         dt_w = getattr(self, "_last_dt", 0.016)
@@ -1049,27 +1591,25 @@ class LyricsBar(Gtk.Window):
         compact_h = 36.0 + 16.0 * self.bg_anim
         target_ph = 278.0 + 50.0 * ease_in_out_cubic(self.settings_anim)
         pill_h = (compact_h + (target_ph - compact_h) * exp) * (1.0 - 0.04 * press_p + bounce * 0.85)
-        base_r = p_rad_cfg
-        pill_r = base_r + 4.0 * exp + 2.0 * press_p
+        pill_r = p_rad_cfg + 4.0 * exp + 2.0 * press_p
         pill_x = (w - pill_w) * 0.5
         y_off = float(APP_SETTINGS.get("pill_y_offset", 6))
         if self._bottom_anchor:
-            win_h = widget.get_allocated_height()
             pill_y = win_h - 12.0 - pill_h + 46.0 * (1.0 - open_p) - 1.5 * press_p
+            win_sy = float(self.mon_h - self._margin_bottom - win_h)
         else:
             pill_y = -46.0 + (46.0 + y_off) * open_p + 1.5 * press_p
+            win_sy = self._win_screen_y
         alpha = open_p
 
         self.cur_pill_rect = (pill_x, pill_y, pill_w, pill_h)
-        _op, _rad, sc_p, _mw = active_pill_geom()
-        sc_p = max(0.70, min(1.55, sc_p))
+        sc_p = max(0.70, min(1.55, p_sc_cfg))
         self._last_pill_scale = sc_p
         self.update_input_region()
 
         r_c, g_c, b_c = self.accent_rgb
-        s0, s1, s2 = (self.stops + [self.accent_rgb] * 3)[:3]
-        t_now = time.monotonic()
-        draw_rr = self.settings_panel.draw_rounded_rect
+        p_style = str(APP_SETTINGS.get("pill_style", "glass"))
+        fg_rgb, use_dark_ink, custom_fg_arg = pill_ink_colors(p_style, self.settings_anim)
 
         cr.save()
         jx, jy = self._jelly_x, self._jelly_y
@@ -1088,279 +1628,74 @@ class LyricsBar(Gtk.Window):
             cr.translate(pcx, piv_y)
             cr.scale(sc_p, sc_p)
             cr.translate(-pcx, -piv_y)
-        draw_rr(cr, pill_x, pill_y, pill_w, pill_h, pill_r)
 
-        p_style = APP_SETTINGS.get("pill_style", "glass")
-        p_op = max(0.30, min(1.0, p_op_cfg))
-        c_bg, c_fg, c_border = custom_pill_colors() if p_style == "custom" else ((0.0, 0.0, 0.0), (0.95, 0.96, 1.0), (1.0, 1.0, 1.0))
-        is_custom_dark = p_style == "custom" and (0.299 * c_fg[0] + 0.587 * c_fg[1] + 0.114 * c_fg[2]) < 0.5
-        use_dark_ink = (p_style in ("paper", "kraft", "frost") or is_custom_dark) and self.settings_anim < 0.25
-        custom_fg_arg = c_fg if (p_style == "custom" and self.settings_anim < 0.25) else None
-        fg_rgb = c_fg if (p_style == "custom" and self.settings_anim < 0.25) else (
-            (0.14, 0.12, 0.10) if p_style == "paper" else ((0.20, 0.14, 0.08) if p_style == "kraft" else ((0.09, 0.15, 0.24) if p_style == "frost" else (0.95, 0.96, 1.0)))
+        draw_pill_surface(
+            cr,
+            pill_x,
+            pill_y,
+            pill_w,
+            pill_h,
+            pill_r,
+            p_style,
+            p_op_cfg,
+            self.stops,
+            self.accent_rgb,
+            alpha,
+            exp=exp,
+            energy=self.energy,
+            press_p=press_p,
+            pop_impulse=self._pop_impulse,
+            settings_anim=self.settings_anim,
+            blur_surf=self.blur_surf,
+            blur_win_xy=(self._win_screen_x, win_sy),
+            mon_size=(self.mon_w, self.mon_h),
         )
 
-        c_bg_lum = (0.299 * c_bg[0] + 0.587 * c_bg[1] + 0.114 * c_bg[2]) if p_style == "custom" else 0.0
-        need_dark_settings_bg = self.settings_anim >= 0.20 and (
-            p_style in ("paper", "kraft", "frost", "outline", "minimal") or (p_style == "custom" and c_bg_lum > 0.45)
-        )
-        if need_dark_settings_bg:
-            cr.set_source_rgba(0.06 + r_c * 0.06, 0.07 + g_c * 0.06, 0.10 + b_c * 0.08, min(0.95, max(0.86, p_op)) * alpha)
-            cr.fill_preserve()
-        elif p_style == "custom":
-            cr.set_source_rgba(c_bg[0], c_bg[1], c_bg[2], min(0.99, p_op) * alpha)
-            cr.fill_preserve()
-        elif p_style == "paper":
-            cr.set_source_rgba(0.95, 0.92, 0.87, min(0.98, max(0.72, p_op)) * alpha)
-            cr.fill_preserve()
-        elif p_style == "kraft":
-            cr.set_source_rgba(0.80, 0.71, 0.57, min(0.98, max(0.72, p_op)) * alpha)
-            cr.fill_preserve()
-        elif p_style == "frost":
-            cr.set_source_rgba(0.90, 0.95, 0.99, min(0.92, max(0.55, p_op)) * alpha)
-            cr.fill_preserve()
-        elif p_style == "crt":
-            cr.set_source_rgba(0.02, 0.07, 0.04, min(0.96, p_op + 0.06 * exp) * alpha)
-            cr.fill_preserve()
-        elif p_style == "neon":
-            cr.set_source_rgba(0.05 + r_c * 0.10, 0.05 + g_c * 0.10, 0.09 + b_c * 0.14, min(0.95, p_op * 0.92 + 0.08 * exp) * alpha)
-            cr.fill_preserve()
-        elif p_style == "aurora":
-            aur = cairo.LinearGradient(pill_x, pill_y, pill_x + pill_w, pill_y + pill_h)
-            aur.add_color_stop_rgba(0.0, s0[0] * 0.58, s0[1] * 0.58, s0[2] * 0.62, min(0.94, p_op * 0.90 + 0.08 * exp) * alpha)
-            aur.add_color_stop_rgba(0.5, s1[0] * 0.52, s1[1] * 0.52, s1[2] * 0.58, min(0.94, p_op * 0.88 + 0.08 * exp) * alpha)
-            aur.add_color_stop_rgba(1.0, s2[0] * 0.58, s2[1] * 0.58, s2[2] * 0.62, min(0.94, p_op * 0.90 + 0.08 * exp) * alpha)
-            cr.set_source(aur)
-            cr.fill_preserve()
-        elif p_style == "outline":
-            cr.set_source_rgba(0.04, 0.05, 0.08, min(0.45, p_op * 0.28 + 0.14 * exp) * alpha)
-            cr.fill_preserve()
-        elif p_style == "oled":
-            cr.set_source_rgba(0.0, 0.0, 0.0, min(0.99, p_op + 0.06 * exp) * alpha)
-            cr.fill_preserve()
-        elif p_style == "minimal":
-            cr.set_source_rgba(0.05, 0.06, 0.09, min(0.84, p_op * 0.62 + 0.14 * exp) * alpha)
-            cr.fill_preserve()
-        elif self.blur_surf is not None:
-            cr.save()
-            cr.clip_preserve()
-            win_x = (self.mon_w - w) * 0.5
-            cr.set_source_surface(self.blur_surf, -win_x, -34.0)
-            cr.get_source().set_extend(cairo.EXTEND_PAD)
-            cr.paint_with_alpha(alpha)
-            tint_a = (p_op * 0.72 + 0.22 * exp) * alpha
-            cr.set_source_rgba(0.04, 0.04, 0.07, min(0.96, tint_a))
-            cr.paint()
-            cr.restore()
-        else:
-            cr.set_source_rgba(0.08 + r_c * 0.08, 0.08 + g_c * 0.08, 0.11 + b_c * 0.09, min(0.96, p_op + 0.12 * exp) * alpha)
-            cr.fill_preserve()
+        if exp <= 0.15 and self.track_duration > 1.0 and self.cur_line:
+            comp_prog_a = (1.0 - min(1.0, exp / 0.15)) * alpha
+            prog_t = max(0.0, min(1.0, self.now_pos / self.track_duration))
+            if prog_t > 0.002 and comp_prog_a > 0.02:
+                s0, s1, s2 = (self.stops + [self.accent_rgb] * 3)[:3]
+                cr.save()
+                rounded_rect(cr, pill_x, pill_y, pill_w, pill_h, pill_r)
+                cr.clip()
+                pg_c = cairo.LinearGradient(pill_x, 0.0, pill_x + pill_w, 0.0)
+                pg_c.add_color_stop_rgba(0.0, min(1.0, s0[0] + 0.12), min(1.0, s0[1] + 0.12), min(1.0, s0[2] + 0.12), 0.42 * comp_prog_a)
+                pg_c.add_color_stop_rgba(0.5, min(1.0, s1[0] + 0.12), min(1.0, s1[1] + 0.12), min(1.0, s1[2] + 0.12), 0.48 * comp_prog_a)
+                pg_c.add_color_stop_rgba(1.0, min(1.0, s2[0] + 0.14), min(1.0, s2[1] + 0.14), min(1.0, s2[2] + 0.14), 0.54 * comp_prog_a)
+                cr.set_source(pg_c)
+                cr.rectangle(pill_x, pill_y + pill_h - 1.6, pill_w * prog_t, 1.6)
+                cr.fill()
+                cr.restore()
 
-        blob_mult = 2.0 if p_style == "neon" else (1.3 if p_style == "aurora" else (0.10 if p_style == "minimal" else (0.0 if p_style in ("oled", "outline", "paper", "kraft", "frost", "crt", "custom") else 1.0)))
-        if blob_mult > 0.01:
-            cr.save()
-            cr.clip_preserve()
-            blob_a = (0.14 + 0.24 * exp + min(0.14, self.energy * 0.20)) * blob_mult * alpha
-            for idx_b, (col, fx, fy, spd, rad_k) in enumerate((
-                (s0, 0.25, 0.30, 0.45, 0.65),
-                (s1, 0.78, 0.65, 0.35, 0.70),
-                (s2, 0.50, 0.85, 0.55, 0.55),
-            )):
-                bx = pill_x + pill_w * (fx + 0.14 * math.sin(t_now * spd + idx_b * 2.1))
-                by = pill_y + pill_h * (fy + 0.12 * math.cos(t_now * (spd * 0.8) + idx_b * 1.7))
-                brad = max(pill_w, pill_h) * rad_k
-                grad = cairo.RadialGradient(bx, by, 4.0, bx, by, brad)
-                grad.add_color_stop_rgba(0.0, col[0], col[1], col[2], min(0.62, blob_a))
-                grad.add_color_stop_rgba(0.6, col[0], col[1], col[2], min(0.36, blob_a * 0.35))
-                grad.add_color_stop_rgba(1.0, col[0], col[1], col[2], 0.0)
-                cr.set_source(grad)
-                cr.paint()
-            cr.restore()
-
-        if p_style in ("paper", "kraft") and self.settings_anim < 0.25:
-            cr.save()
-            cr.clip_preserve()
-            grain_a = (0.045 if p_style == "paper" else 0.075) * alpha
-            cr.set_source_rgba(0.28, 0.20, 0.12, grain_a)
-            cr.set_line_width(1.0)
-            gy = pill_y + 3.0
-            while gy < pill_y + pill_h:
-                cr.move_to(pill_x, gy)
-                cr.line_to(pill_x + pill_w, gy)
-                gy += 5.0 if p_style == "paper" else 4.0
-            cr.stroke()
-            cr.restore()
-        elif p_style == "crt":
-            cr.save()
-            cr.clip_preserve()
-            cr.set_source_rgba(0.18, 0.96, 0.44, 0.065 * alpha)
-            cr.set_line_width(1.0)
-            gy = pill_y + 2.0
-            while gy < pill_y + pill_h:
-                cr.move_to(pill_x, gy)
-                cr.line_to(pill_x + pill_w, gy)
-                gy += 3.0
-            cr.stroke()
-            cr.restore()
-        elif p_style == "frost" and self.settings_anim < 0.25:
-            cr.save()
-            cr.clip_preserve()
-            sheen = cairo.LinearGradient(pill_x, pill_y, pill_x + pill_w, pill_y + pill_h)
-            sheen.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.36 * alpha)
-            sheen.add_color_stop_rgba(0.5, 0.85, 0.94, 1.0, 0.06 * alpha)
-            sheen.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.22 * alpha)
-            cr.set_source(sheen)
-            cr.paint()
-            cr.restore()
-        elif p_style == "glass":
-            cr.save()
-            cr.clip_preserve()
-            amb_rad = max(pill_w, pill_h) * 0.68
-            amb_l = cairo.RadialGradient(pill_x + pill_w * 0.22, pill_y + pill_h * 0.25, 4.0, pill_x + pill_w * 0.22, pill_y + pill_h * 0.25, amb_rad)
-            amb_l.add_color_stop_rgba(0.0, s0[0], s0[1], s0[2], 0.18 * alpha)
-            amb_l.add_color_stop_rgba(1.0, s0[0], s0[1], s0[2], 0.0)
-            cr.set_source(amb_l)
-            cr.paint()
-            amb_r = cairo.RadialGradient(pill_x + pill_w * 0.80, pill_y + pill_h * 0.78, 4.0, pill_x + pill_w * 0.80, pill_y + pill_h * 0.78, amb_rad * 0.95)
-            amb_r.add_color_stop_rgba(0.0, s2[0], s2[1], s2[2], 0.15 * alpha)
-            amb_r.add_color_stop_rgba(1.0, s2[0], s2[1], s2[2], 0.0)
-            cr.set_source(amb_r)
-            cr.paint()
-            sheen = cairo.LinearGradient(pill_x, pill_y, pill_x, pill_y + pill_h * 0.55)
-            sheen.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.14 * alpha)
-            sheen.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0)
-            cr.set_source(sheen)
-            cr.paint()
-            cr.restore()
-
-        if self.settings_anim > 0.02:
-            cr.save()
-            cr.clip_preserve()
-            cr.set_source_rgba(0.04, 0.05, 0.08, 0.72 * self.settings_anim * alpha)
-            cr.paint()
-            cr.restore()
-
-        b_w_ovr = float(APP_SETTINGS.get("pill_border_width", 0.0) or 0.0)
-        b_alpha_ovr = max(0.0, min(1.0, float(APP_SETTINGS.get("pill_border_alpha", 1.0))))
-        b_mode_ovr = str(APP_SETTINGS.get("pill_border_mode", "auto"))
-        if b_w_ovr > 0.01 or b_mode_ovr == "custom" or b_alpha_ovr < 0.999:
-            b_lw = b_w_ovr if b_w_ovr > 0.01 else (1.6 + 0.6 * press_p)
-            if b_mode_ovr == "custom":
-                bh = max(0.0, min(1.0, float(APP_SETTINGS.get("pill_border_hue", 0.58))))
-                br, bg_c, bb = colorsys.hls_to_rgb(bh, 0.70, 0.78)
-                cr.set_source_rgba(br, bg_c, bb, 0.92 * b_alpha_ovr * alpha)
-            else:
-                edge = cairo.LinearGradient(pill_x, pill_y, pill_x + pill_w, pill_y + pill_h)
-                edge.add_color_stop_rgba(0.0, min(1.0, s0[0] + 0.18), min(1.0, s0[1] + 0.18), min(1.0, s0[2] + 0.18), 0.92 * b_alpha_ovr * alpha)
-                edge.add_color_stop_rgba(1.0, min(1.0, s2[0] + 0.18), min(1.0, s2[1] + 0.18), min(1.0, s2[2] + 0.18), 0.92 * b_alpha_ovr * alpha)
-                cr.set_source(edge)
-            cr.set_line_width(b_lw)
-            cr.stroke()
-        elif p_style == "neon":
-            ang = t_now * 1.15
-            dx = math.cos(ang) * pill_w * 0.55
-            dy = math.sin(ang) * pill_h * 0.65
-            ncx = pill_x + pill_w * 0.5
-            ncy = pill_y + pill_h * 0.5
-            gx0, gy0 = ncx - dx, ncy - dy
-            gx1, gy1 = ncx + dx, ncy + dy
-            c0 = (min(1.0, s0[0] + 0.24), min(1.0, s0[1] + 0.24), min(1.0, s0[2] + 0.24))
-            c1 = (min(1.0, s1[0] + 0.22), min(1.0, s1[1] + 0.22), min(1.0, s1[2] + 0.22))
-            c2 = (min(1.0, s2[0] + 0.24), min(1.0, s2[1] + 0.24), min(1.0, s2[2] + 0.24))
-            shimmer = 0.5 + 0.5 * math.sin(t_now * 2.1)
-            cr.save()
-            cr.clip_preserve()
-            edge_in = cairo.LinearGradient(gx0, gy0, gx1, gy1)
-            edge_in.add_color_stop_rgba(0.0, c0[0], c0[1], c0[2], (0.30 + 0.14 * shimmer) * alpha)
-            edge_in.add_color_stop_rgba(0.35, c1[0], c1[1], c1[2], 0.44 * alpha)
-            edge_in.add_color_stop_rgba(0.7, c2[0], c2[1], c2[2], 0.42 * alpha)
-            edge_in.add_color_stop_rgba(1.0, c0[0], c0[1], c0[2], (0.30 + 0.14 * (1.0 - shimmer)) * alpha)
-            cr.set_source(edge_in)
-            cr.set_line_width(7.5)
-            cr.stroke_preserve()
-            cr.restore()
-            edge = cairo.LinearGradient(gx0, gy0, gx1, gy1)
-            edge.add_color_stop_rgba(0.0, c0[0], c0[1], c0[2], 0.96 * alpha)
-            edge.add_color_stop_rgba(0.35, c1[0], c1[1], c1[2], 0.99 * alpha)
-            edge.add_color_stop_rgba(0.7, c2[0], c2[1], c2[2], 0.98 * alpha)
-            edge.add_color_stop_rgba(1.0, c0[0], c0[1], c0[2], 0.95 * alpha)
-            cr.set_source(edge)
-            cr.set_line_width(1.9 + 0.8 * press_p)
-            cr.stroke()
-        elif p_style == "outline":
-            edge = cairo.LinearGradient(pill_x, pill_y, pill_x + pill_w, pill_y + pill_h)
-            edge.add_color_stop_rgba(0.0, min(1.0, s0[0] + 0.18), min(1.0, s0[1] + 0.18), min(1.0, s0[2] + 0.18), 0.92 * alpha)
-            edge.add_color_stop_rgba(1.0, min(1.0, s2[0] + 0.18), min(1.0, s2[1] + 0.18), min(1.0, s2[2] + 0.18), 0.92 * alpha)
-            cr.set_source(edge)
-            cr.set_line_width(1.6 + 0.6 * press_p)
-            cr.stroke()
-        elif p_style == "aurora":
-            edge = cairo.LinearGradient(pill_x, pill_y, pill_x + pill_w, pill_y + pill_h)
-            edge.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.36 * alpha)
-            edge.add_color_stop_rgba(0.5, min(1.0, s1[0] + 0.25), min(1.0, s1[1] + 0.25), min(1.0, s1[2] + 0.25), 0.44 * alpha)
-            edge.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.26 * alpha)
-            cr.set_source(edge)
-            cr.set_line_width(1.2 + 0.6 * press_p)
-            cr.stroke()
-        elif p_style == "paper" and self.settings_anim < 0.25:
-            cr.set_source_rgba(0.24, 0.19, 0.14, 0.34 * alpha)
-            cr.set_line_width(1.2 + 0.5 * press_p)
-            cr.stroke()
-        elif p_style == "kraft" and self.settings_anim < 0.25:
-            cr.set_source_rgba(0.35, 0.24, 0.13, 0.52 * alpha)
-            cr.set_line_width(1.4 + 0.5 * press_p)
-            cr.set_dash([5.0, 4.0])
-            cr.stroke()
-            cr.set_dash([])
-        elif p_style == "frost" and self.settings_anim < 0.25:
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.72 * alpha)
-            cr.set_line_width(1.3 + 0.5 * press_p)
-            cr.stroke()
-        elif p_style == "crt":
-            cr.set_source_rgba(0.24, 0.96, 0.50, (0.58 + 0.28 * press_p) * alpha)
-            cr.set_line_width(1.4 + 0.6 * press_p)
-            cr.stroke()
-        elif p_style == "custom" and self.settings_anim < 0.25:
-            cr.set_source_rgba(c_border[0], c_border[1], c_border[2], (0.62 + 0.24 * press_p) * alpha)
-            cr.set_line_width(1.3 + 0.5 * press_p)
-            cr.stroke()
-        elif p_style == "minimal":
-            cr.set_source_rgba(1.0, 1.0, 1.0, (0.14 + 0.25 * press_p) * alpha)
-            cr.set_line_width(0.9 + 0.5 * press_p)
-            cr.stroke()
-        elif p_style == "oled":
-            cr.set_source_rgba(r_c * 0.35 + 0.65, g_c * 0.35 + 0.65, b_c * 0.35 + 0.65, (0.28 + 0.35 * press_p) * alpha)
-            cr.set_line_width(1.0 + 0.6 * press_p)
-            cr.stroke()
-        else:
-            edge_mult = 1.0 + 1.4 * press_p + 1.2 * self._pop_impulse
-            edge = cairo.LinearGradient(pill_x, pill_y, pill_x + pill_w, pill_y + pill_h)
-            edge.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, min(0.85, 0.24 * edge_mult) * alpha)
-            edge.add_color_stop_rgba(0.5, r_c, g_c, b_c, min(0.95, 0.24 * edge_mult) * alpha)
-            edge.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, min(0.75, 0.14 * edge_mult) * alpha)
-            cr.set_source(edge)
-            cr.set_line_width(1.0 + 0.8 * press_p)
-            cr.stroke()
-
-        draw_rr(cr, pill_x + 8, pill_y + 2, pill_w - 16, pill_h - 4, max(8.0, pill_r - 2))
+        rounded_rect(cr, pill_x + 8, pill_y + 2, pill_w - 16, pill_h - 4, max(8.0, pill_r - 2))
         cr.clip()
 
         lp = 1.0 - (1.0 - self.line_anim) ** 3
         has_wave = APP_SETTINGS.get("show_mini_wave", True) and (not self.is_instrumental) and bool(self.cur_line) and exp <= 0.05
         wave_pad = 14.0 if has_wave else 0.0
-        cx = w * 0.5 + wave_pad * 0.5
+        hud_shift = 34.0 * hud_a * (1.0 - exp)
+        cx = w * 0.5 + wave_pad * 0.5 - hud_shift
         cy = pill_y + 18.0 + 8.0 * self.bg_anim * (1.0 - exp) + 92.0 * exp
-        cur_max_tw = max(120.0, target_pw - (56.0 if has_wave else 48.0))
+        cur_max_tw = max(120.0, target_pw - (56.0 if has_wave else 48.0) - (72.0 * hud_a * (1.0 - exp)))
         text_vis = 1.0 - self.embers_anim
 
         if has_wave and text_vis > 0.01:
             wx0 = pill_x + 14.0
+            s0, s1, s2 = (self.stops + [self.accent_rgb] * 3)[:3]
+            n_mb = max(1, len(self.mini_bars) - 1)
             for bi, bv in enumerate(self.mini_bars):
+                t_b = bi / n_mb
+                c_a, c_b = (s0, s1) if t_b <= 0.5 else (s1, s2)
+                f_b = t_b * 2.0 if t_b <= 0.5 else (t_b - 0.5) * 2.0
+                mr = c_a[0] + (c_b[0] - c_a[0]) * f_b
+                mg = c_a[1] + (c_b[1] - c_a[1]) * f_b
+                mb = c_a[2] + (c_b[2] - c_a[2]) * f_b
                 bh = max(3.0, min(16.0, 3.0 + bv * 16.0))
                 bx = wx0 + bi * 4.2
                 by = cy - bh * 0.5
-                cr.set_source_rgba(r_c, g_c, b_c, (0.65 + 0.35 * bv) * text_vis * alpha * (1.0 - exp))
-                draw_rr(cr, bx, by, 2.4, bh, 1.2)
+                cr.set_source_rgba(mr, mg, mb, (0.68 + 0.32 * bv) * text_vis * alpha * (1.0 - exp))
+                rounded_rect(cr, bx, by, 2.4, bh, 1.2)
                 cr.fill()
 
         p_s = self.display_progress
@@ -1370,54 +1705,10 @@ class LyricsBar(Gtk.Window):
 
         self._lyric_hitboxes = []
         if exp > 0.02 and (1.0 - self.settings_anim) > 0.02:
-            exp_a = exp * (1.0 - self.settings_anim)
-            exp_tw = pill_w - 52.0
-            bg_push = 16.0 * self.bg_anim
-            header = self.track_label
-            if header and self.source_label:
-                header = f"{header}  ·  {self.source_label}"
-            tl_col = fg_rgb if use_dark_ink else (r_c * 0.5 + 0.48, g_c * 0.5 + 0.48, b_c * 0.5 + 0.48)
-            tl_base_a = (0.68 if use_dark_ink else 0.80) * exp_a * alpha
-            if self._track_fade < 0.999 and self._prev_track_label:
-                prev_h = self._prev_track_label
-                if self._prev_source_label:
-                    prev_h = f"{prev_h}  ·  {self._prev_source_label}"
-                self.renderer.draw_sub_text(cr, prev_h, cx, pill_y + 18.0 - 3.0 * self._track_fade, exp_tw, tl_base_a * (1.0 - self._track_fade), self.meta_font_desc, tl_col)
-            if header:
-                self.renderer.draw_sub_text(cr, header, cx, pill_y + 18.0 + 3.0 * (1.0 - self._track_fade), exp_tw, tl_base_a * self._track_fade, self.meta_font_desc, tl_col)
-            gx, gy = pill_x + pill_w - 34.0, pill_y + 8.0
-            self._gear_rect = (gx - 4.0, gy - 4.0, 28.0, 28.0)
-            self.renderer.draw_sub_text(cr, "⚙", gx + 10.0, gy + 10.0, 22.0, 0.72 * exp_a * alpha, self.meta_font_desc, fg_rgb)
-            scroll_dy = self._scroll_y
-            p2 = self.prev_lines[0] if len(self.prev_lines) > 1 else ""
-            p1 = self.prev_lines[1] if len(self.prev_lines) > 1 else self.prev_line
-            ctx_slots = [
-                (0, p2, cy - 62.0 + scroll_dy, (0.55 - 0.20 * lp), 0.88 - 0.04 * lp),
-                (1, p1, cy - 31.0 + scroll_dy, (0.95 - 0.40 * lp), 1.01 - 0.13 * lp),
-                (2, self.next_lines[0] if len(self.next_lines) > 0 else "", cy + 31.0 + bg_push + scroll_dy, (0.36 + 0.24 * lp), 0.84 + 0.04 * lp),
-                (3, self.next_lines[1] if len(self.next_lines) > 1 else "", cy + 62.0 + bg_push + scroll_dy, (0.20 + 0.20 * lp), 0.82 + 0.02 * lp),
-                (4, self.next_lines[2] if len(self.next_lines) > 2 else "", cy + 93.0 + bg_push + scroll_dy, 0.24 * lp, 0.82),
-            ]
-            can_pick = (1.0 - self.settings_anim) > 0.5 and exp > 0.5
-            for slot_i, ltxt, ly, la, lsc in ctx_slots:
-                if not ltxt:
-                    continue
-                top_d = max(0.0, min(1.0, (ly - (pill_y + 30.0)) / 24.0))
-                bot_d = max(0.0, min(1.0, ((pill_y + pill_h - 42.0) - ly) / 24.0))
-                edge_fade = min(top_d, bot_d)
-                if edge_fade <= 0.01:
-                    continue
-                lt = self._line_times[slot_i] if slot_i < len(self._line_times) else None
-                is_hov = can_pick and (self._hover_lyric_idx == slot_i) and (lt is not None)
-                if is_hov:
-                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.09 * exp_a * alpha * edge_fade)
-                    draw_rr(cr, pill_x + 18.0, ly - 13.0, pill_w - 36.0, 26.0, 8.0)
-                    cr.fill()
-                self.renderer.draw_sub_text(cr, ltxt, cx, ly, exp_tw, min(0.98, la * edge_fade + (0.28 if is_hov else 0.0)) * exp_a * alpha, self.exp_font_desc, fg_rgb, scale=lsc)
-                if can_pick and lt is not None:
-                    self._lyric_hitboxes.append((slot_i, (pill_x + 18.0, ly - 13.0, pill_w - 36.0, 26.0), lt))
+            self._draw_expanded_context(cr, pill_x, pill_y, pill_w, pill_h, cx, cy, exp, lp, alpha, fg_rgb, use_dark_ink)
         else:
             self._gear_rect = None
+            self._sync_btn_rect = None
 
         if self.settings_anim > 0.02:
             self.settings_panel.draw(cr, pill_x, pill_y, pill_w, pill_h, self.settings_anim * alpha)
@@ -1428,6 +1719,7 @@ class LyricsBar(Gtk.Window):
                 self.draw_idle_spinner(cr, cx, cy, self.embers_anim * lyr_vis * alpha * exp, fg_rgb)
             elif APP_SETTINGS.get("show_embers", True):
                 self.draw_embers(cr, cx, cy, self.embers_anim * lyr_vis * alpha)
+
         text_vis = (1.0 - self.embers_anim) * lyr_vis
         use_line_only = not (self.cur_is_word or APP_SETTINGS.get("word_fallback_sweep", False))
         if self.cur_line and text_vis > 0.01:
@@ -1445,12 +1737,14 @@ class LyricsBar(Gtk.Window):
                     cr, self.cur_line, cx, line_y, pill_w - 52.0, line_a,
                     self.now_pos, self.cur_words, self.display_progress, self.accent_rgb,
                     self.exp_font_desc, scale=cur_scale, line_only=use_line_only, dark_text=use_dark_ink,
+                    fg_rgb=custom_fg_arg,
                 )
                 if self.cur_bg and self.bg_anim > 0.02:
                     self.renderer.draw_karaoke_line(
                         cr, self.cur_bg, cx, line_y + 21.0, pill_w - 64.0, 0.74 * line_a * self.bg_anim,
                         self.now_pos, self.cur_bg_words, self.display_bg_progress, self.accent_rgb,
                         self.bg_font_desc, scale=0.95, allow_lift=False, line_only=use_line_only, dark_text=use_dark_ink,
+                        fg_rgb=custom_fg_arg,
                     )
             else:
                 base_cy = cy - 8.5 * self.bg_anim
@@ -1465,26 +1759,36 @@ class LyricsBar(Gtk.Window):
                         cr, self.cur_bg, cx, line_y + 17.0, cur_max_tw, 0.74 * lp * self.bg_anim * text_vis * alpha,
                         self.now_pos, self.cur_bg_words, self.display_bg_progress, self.accent_rgb,
                         self.bg_font_desc, scale=0.95, allow_lift=False, line_only=use_line_only, dark_text=use_dark_ink,
+                        fg_rgb=custom_fg_arg,
                     )
 
         self._ctrl_hitboxes = []
+        self._sync_hitboxes = []
         if exp > 0.04 and (1.0 - self.settings_anim) > 0.04:
             exp_ctrl_a = exp * (1.0 - self.settings_anim)
-            self._draw_media_controls(cr, cx, pill_y, pill_h, exp_ctrl_a, alpha)
-            if self.track_duration > 1.0:
-                prog_t = max(0.0, min(1.0, self.now_pos / self.track_duration))
-                cr.save()
-                draw_rr(cr, pill_x, pill_y, pill_w, pill_h, rad)
-                cr.clip()
-                bar_y = pill_y + pill_h - 1.5
-                cr.set_source_rgba(fg_rgb[0], fg_rgb[1], fg_rgb[2], 0.10 * exp_ctrl_a * alpha)
-                cr.rectangle(pill_x, bar_y, pill_w, 1.5)
-                cr.fill()
-                if prog_t > 0.001:
-                    cr.set_source_rgba(min(1.0, r_c + 0.15), min(1.0, g_c + 0.15), min(1.0, b_c + 0.15), 0.78 * exp_ctrl_a * alpha)
-                    cr.rectangle(pill_x, bar_y, pill_w * prog_t, 1.5)
-                    cr.fill()
-                cr.restore()
+            self._draw_media_controls(cr, pill_x, pill_w, cx, pill_y, pill_h, exp_ctrl_a, alpha, fg_rgb)
+            self._draw_sync_drawer(cr, pill_x, pill_w, pill_y, pill_h, exp_ctrl_a, alpha, fg_rgb)
+            self._draw_progress_bar(cr, pill_x, pill_y, pill_w, pill_h, pill_r, exp_ctrl_a, alpha, fg_rgb)
+        else:
+            self._prog_rect = None
+
+        if hud_a > 0.02 and self._hud_text and (1.0 - self.settings_anim) > 0.2:
+            if exp <= 0.15:
+                hw = min(84.0, max(54.0, len(self._hud_text) * 6.8 + 14.0))
+                hx0 = pill_x + pill_w - hw - 10.0
+                hy0 = cy - 10.0
+            else:
+                hw = min(220.0, max(90.0, len(self._hud_text) * 7.2 + 24.0))
+                hx0 = cx - hw * 0.5
+                hy0 = pill_y + 38.0
+            cr.set_source_rgba(r_c, g_c, b_c, 0.26 * hud_a * alpha)
+            rounded_rect(cr, hx0, hy0, hw, 20.0, 7.0)
+            cr.fill()
+            cr.set_source_rgba(r_c, g_c, b_c, 0.55 * hud_a * alpha)
+            cr.set_line_width(1.0)
+            rounded_rect(cr, hx0, hy0, hw, 20.0, 7.0)
+            cr.stroke()
+            self.renderer.draw_sub_text(cr, self._hud_text, hx0 + hw * 0.5, hy0 + 10.0, hw - 8.0, 0.96 * hud_a * alpha, self.meta_font_desc, fg_rgb)
 
         cr.restore()
         return False

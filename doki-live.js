@@ -159,7 +159,11 @@
     var rect = ed ? ed.getBoundingClientRect() : null;
     if (!rect || rect.width < 40 || rect.height < 60 || vis <= 0.01 || !dispBars.length) {
       c.style.display = "none";
-      requestAnimationFrame(renderEqFrame);
+      if (vis > 0.01) {
+        requestAnimationFrame(renderEqFrame);
+      } else {
+        rafRunning = false;
+      }
       return;
     }
     c.style.display = "block";
@@ -188,7 +192,7 @@
     var barW = Math.max(2, step * (1 - gap));
     var style = msg.style || "bars";
 
-    if (style === "wave") {
+    if (style === "wave" || style === "line" || style === "ribbon") {
       var svals = vals.slice();
       for (var pass = 0; pass < 3; pass++) {
         var next = [];
@@ -205,35 +209,54 @@
         pts.push([k * step + step * 0.5, h - Math.max(2, svals[k] * (h - 4))]);
       }
       pts.push([w, h - Math.max(2, svals[svals.length - 1] * (h - 4))]);
-      ctx.beginPath();
-      ctx.moveTo(0, h);
-      ctx.lineTo(pts[0][0], pts[0][1]);
-      for (var p = 0; p < pts.length - 1; p++) {
-        var p0 = pts[Math.max(0, p - 1)];
-        var p1 = pts[p];
-        var p2 = pts[p + 1];
-        var p3 = pts[Math.min(pts.length - 1, p + 2)];
-        ctx.bezierCurveTo(
-          p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6,
-          p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6,
-          p2[0], p2[1]
-        );
-      }
-      ctx.lineTo(w, h);
-      ctx.closePath();
       var op = (typeof msg.ide_op === "number" ? msg.ide_op : 0.22);
       var gr = ctx.createLinearGradient(0, 0, w, 0);
       gr.addColorStop(0, lerpColor(stops, 0, op * vis));
       gr.addColorStop(0.5, lerpColor(stops, 0.5, op * vis));
       gr.addColorStop(1, lerpColor(stops, 1, op * vis));
-      ctx.fillStyle = gr;
-      ctx.fill();
       var sop = Math.min(0.85, op * 1.9);
       var gs = ctx.createLinearGradient(0, 0, w, 0);
       gs.addColorStop(0, lerpColor(stops, 0, sop * vis));
       gs.addColorStop(0.5, lerpColor(stops, 0.5, sop * vis));
       gs.addColorStop(1, lerpColor(stops, 1, sop * vis));
-      ctx.lineWidth = 1.6;
+
+      function traceSpline(points) {
+        ctx.beginPath();
+        ctx.moveTo(points[0][0], points[0][1]);
+        for (var p = 0; p < points.length - 1; p++) {
+          var p0 = points[Math.max(0, p - 1)];
+          var p1 = points[p];
+          var p2 = points[p + 1];
+          var p3 = points[Math.min(points.length - 1, p + 2)];
+          ctx.bezierCurveTo(
+            p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6,
+            p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6,
+            p2[0], p2[1]
+          );
+        }
+      }
+
+      if (style === "ribbon") {
+        var pts2 = pts.map(function (pt, idx) {
+          return [pt[0], Math.max(0, Math.min(h, pt[1] - 12 * (0.4 + 0.6 * Math.sin(idx * 0.22))))];
+        });
+        traceSpline(pts2);
+        ctx.lineTo(w, h);
+        ctx.lineTo(0, h);
+        ctx.closePath();
+        ctx.fillStyle = gr;
+        ctx.fill();
+      }
+      if (style === "wave" || style === "ribbon") {
+        traceSpline(pts);
+        ctx.lineTo(w, h);
+        ctx.lineTo(0, h);
+        ctx.closePath();
+        ctx.fillStyle = gr;
+        ctx.fill();
+      }
+      traceSpline(pts);
+      ctx.lineWidth = style === "line" ? 2.4 : 1.6;
       ctx.strokeStyle = gs;
       ctx.stroke();
       ctx.restore();
@@ -259,8 +282,47 @@
         ctx.beginPath();
         ctx.roundRect(x, h - bh, barW, ch, rad);
         ctx.fill();
+      } else if (style === "mirror") {
+        var mh = Math.max(3, bh * 0.68);
+        var eh = Math.max(2, bh * 0.30);
+        var midY = h - h * 0.32;
+        var mr = Math.min(barW * 0.45, eh * 0.5);
+        ctx.beginPath();
+        ctx.roundRect(x, midY - mh, barW, mh, mr);
+        ctx.fill();
+        ctx.save();
+        ctx.globalAlpha *= 0.36;
+        ctx.beginPath();
+        ctx.roundRect(x, midY + 3, barW, eh, mr);
+        ctx.fill();
+        ctx.restore();
+      } else if (style === "led") {
+        var segH = Math.max(3, Math.min(7, h / 18));
+        var segGap = Math.max(2, segH * 0.45);
+        var pitch = segH + segGap;
+        var nSeg = Math.max(1, Math.floor(bh / pitch));
+        for (var si = 0; si < nSeg; si++) {
+          ctx.fillRect(x, h - (si + 1) * pitch + segGap, barW, segH);
+        }
+      } else if (style === "peaks") {
+        var stemW = Math.max(1.5, Math.min(3, barW * 0.28));
+        ctx.save();
+        ctx.globalAlpha *= 0.48;
+        ctx.fillRect(x + (barW - stemW) * 0.5, h - bh + 4, stemW, Math.max(2, bh - 4));
+        ctx.restore();
+        ctx.fillRect(x, h - bh, barW, 3);
+      } else if (style === "blocks") {
+        var bgrad = ctx.createLinearGradient(0, h, 0, h - bh);
+        bgrad.addColorStop(0, lerpColor(stops, bi / Math.max(1, n - 1), 0.48));
+        bgrad.addColorStop(1, lerpColor(stops, bi / Math.max(1, n - 1), 0.98));
+        ctx.fillStyle = bgrad;
+        ctx.fillRect(x, h - bh, barW, bh);
       } else {
         var br = Math.min(barW * 0.45, bh * 0.5);
+        var rgrad = ctx.createLinearGradient(0, h, 0, h - bh);
+        rgrad.addColorStop(0, lerpColor(stops, bi / Math.max(1, n - 1), 0.48));
+        rgrad.addColorStop(1, lerpColor(stops, bi / Math.max(1, n - 1), 0.98));
+        ctx.fillStyle = rgrad;
         ctx.beginPath();
         ctx.roundRect(x, h - bh, barW, bh, [br, br, 0, 0]);
         ctx.fill();

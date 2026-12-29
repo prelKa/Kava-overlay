@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import colorsys
+import copy
 import json
 import logging
 import os
@@ -24,6 +25,7 @@ SECRETS_PATH = os.path.join(CONFIG_DIR, "secrets.json")
 SETTINGS_PATH = os.path.join(CONFIG_DIR, "settings.json")
 PALETTE_PATH = os.path.join(CONFIG_DIR, "palette.json")
 TRACK_OFFSETS_PATH = os.path.join(CONFIG_DIR, "sync_offsets.json")
+TRACK_SOURCES_PATH = os.path.join(CONFIG_DIR, "track_sources.json")
 
 SPOTIFY_BUS = "org.mpris.MediaPlayer2.spotify"
 MPRIS_PATH = "/org/mpris/MediaPlayer2"
@@ -102,6 +104,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "wp_trans_ms": 1050,
     "use_lyricsplus": True,
     "use_lrclib": True,
+    "auto_sync": True,
     "word_fallback_sweep": False,
     "clear_cache_ts": 0,
 }
@@ -181,7 +184,7 @@ def custom_pill_colors(cfg: dict[str, Any] | None = None) -> tuple[tuple[float, 
 
 def save_settings(cfg: dict[str, Any], immediate: bool = False) -> None:
     global _save_timer
-    snapshot = dict(cfg)
+    snapshot = copy.deepcopy(dict(cfg))
     if immediate:
         with _save_lock:
             if _save_timer is not None:
@@ -195,6 +198,14 @@ def save_settings(cfg: dict[str, Any], immediate: bool = False) -> None:
         _save_timer = threading.Timer(0.18, _write_settings_now, args=(snapshot,))
         _save_timer.daemon = True
         _save_timer.start()
+
+
+def replace_settings(new_cfg: dict[str, Any]) -> None:
+    """Update APP_SETTINGS in place without briefly emptying it."""
+    stale = [k for k in list(APP_SETTINGS.keys()) if k not in new_cfg]
+    APP_SETTINGS.update(new_cfg)
+    for k in stale:
+        APP_SETTINGS.pop(k, None)
 
 
 def get_last_written_mtime() -> float:
@@ -215,7 +226,7 @@ def load_track_offsets() -> dict[str, int]:
         if isinstance(data, dict):
             for k, v in data.items():
                 if isinstance(k, str) and isinstance(v, (int, float)):
-                    out[k] = max(-3000, min(3000, int(round(v))))
+                    out[k] = max(-10000, min(10000, int(round(v))))
     except FileNotFoundError:
         pass
     except Exception as exc:
@@ -234,7 +245,7 @@ def set_track_sync_offset_ms(track_id: str, offset_ms: int) -> int:
     if not track_id:
         return 0
     offsets = load_track_offsets()
-    val = max(-3000, min(3000, int(round(offset_ms))))
+    val = max(-10000, min(10000, int(round(offset_ms))))
     if val == 0:
         offsets.pop(str(track_id), None)
     else:
@@ -250,7 +261,54 @@ def set_track_sync_offset_ms(track_id: str, offset_ms: int) -> int:
     return val
 
 
-def _detect_wallpaper_dir() -> str:
+_track_sources_cache: dict[str, str] | None = None
+
+
+def load_track_sources() -> dict[str, str]:
+    global _track_sources_cache
+    if _track_sources_cache is not None:
+        return _track_sources_cache
+    out: dict[str, str] = {}
+    try:
+        with open(TRACK_SOURCES_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            for k, v in data.items():
+                if isinstance(k, str) and isinstance(v, str) and v:
+                    out[k] = v
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        log.debug("Failed to load track sources: %s", exc)
+    _track_sources_cache = out
+    return out
+
+
+def get_track_source_pref(track_id: str) -> str:
+    if not track_id:
+        return ""
+    return str(load_track_sources().get(str(track_id), ""))
+
+
+def set_track_source_pref(track_id: str, source: str) -> None:
+    if not track_id:
+        return
+    prefs = load_track_sources()
+    if not source:
+        prefs.pop(str(track_id), None)
+    else:
+        prefs[str(track_id)] = str(source)
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        tmp = TRACK_SOURCES_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(prefs, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, TRACK_SOURCES_PATH)
+    except Exception as exc:
+        log.warning("Failed to save track source preference: %s", exc)
+
+
+def detect_wallpaper_dir() -> str:
     for cand in ("~/Изображения/Wallpapers", "~/Pictures/Wallpapers"):
         p = os.path.expanduser(cand)
         if os.path.isdir(p):
@@ -264,8 +322,9 @@ def _detect_wallpaper_dir() -> str:
     return os.path.expanduser("~/Pictures/Wallpapers")
 
 
+_detect_wallpaper_dir = detect_wallpaper_dir
 APP_SETTINGS: dict[str, Any] = load_settings()
-WALLPAPER_DIR = _detect_wallpaper_dir()
+WALLPAPER_DIR = detect_wallpaper_dir()
 WALLPAPER_INDEX = os.path.join(WALLPAPER_DIR, "index.json")
 
 

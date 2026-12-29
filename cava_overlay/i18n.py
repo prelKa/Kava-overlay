@@ -143,6 +143,16 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "open_layout_editor": ("Открыть редактор макета", "Open layout editor"),
     "show_pill": ("Пилюля", "Pill"),
     "show_sec_eq": ("Второй экран", "2nd monitor"),
+    # Pill sync studio & UX
+    "auto_sync": ("Автосинхр.", "Auto-sync"),
+    "tap_line_sync": ("Сейчас эта строка!", "Sing line now!"),
+    "tap_line_target": ("Поймай: «{line}»", "Tap on: \"{line}\""),
+    "sync_locked_msg": ("Синхронизация: {val}", "Sync locked: {val}"),
+    "src_switch": ("Источник ({n})", "Source ({n})"),
+    "apply_global_sync": ("В глобал.", "Make global"),
+    "global_sync_saved": ("Глоб. задержка: {val}", "Global offset: {val}"),
+    "sync_btn": ("Синхр", "Sync"),
+    "sync_tap_hint": ("Поймать", "Sync here"),
 }
 
 

@@ -49,9 +49,43 @@ THEME_KEYS: tuple[str, ...] = (
     "eq_alpha",
 )
 
-_PILL_STYLES = {"glass", "neon", "minimal", "oled", "aurora", "outline", "custom", "paper", "kraft", "frost", "crt"}
-_EQ_STYLES = {"bars", "wave", "capsules", "dots", "mirror", "line", "led", "ribbon", "peaks", "blocks"}
-_EQ_EDGES = {"bottom", "top", "left", "right"}
+PILL_STYLE_KEYS: tuple[str, ...] = (
+    "glass",
+    "neon",
+    "minimal",
+    "oled",
+    "aurora",
+    "outline",
+    "custom",
+)
+
+PILL_STYLE_PRESETS: dict[str, tuple[float, int, float]] = {
+    "glass": (0.78, 12, 1.0),
+    "neon": (0.82, 14, 1.5),
+    "minimal": (0.68, 10, 0.65),
+    "oled": (0.96, 12, 1.1),
+    "aurora": (0.84, 14, 1.25),
+    "outline": (0.72, 12, 1.0),
+    "custom": (0.84, 12, 0.8),
+}
+
+EQ_STYLE_KEYS: tuple[str, ...] = (
+    "bars",
+    "wave",
+    "capsules",
+    "dots",
+    "mirror",
+    "line",
+    "led",
+    "ribbon",
+    "peaks",
+    "blocks",
+)
+EQ_EDGE_KEYS: tuple[str, ...] = ("bottom", "top", "left", "right")
+
+_PILL_STYLES = set(PILL_STYLE_KEYS) | {"paper", "kraft", "frost", "crt"}
+_EQ_STYLES = set(EQ_STYLE_KEYS)
+_EQ_EDGES = set(EQ_EDGE_KEYS)
 
 _NUMERIC_BOUNDS: dict[str, tuple[float, float, bool]] = {
     "pill_opacity": (0.30, 1.0, False),

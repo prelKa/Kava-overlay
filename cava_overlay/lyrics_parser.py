@@ -392,7 +392,7 @@ def scale_lines(lines: list[LyricLine], factor: float) -> list[LyricLine]:
 
 
 def norm_text(s: str) -> str:
-    return re.sub(r"[^a-z0-9а-яё]+", "", (s or "").lower())
+    return re.sub(r"[\W_]+", "", (s or "").lower())
 
 
 def norm_lat(s: str) -> str:
@@ -403,10 +403,10 @@ def text_matches(target: str, candidate: str, min_sub: int = 4) -> bool:
     t_n, c_n = norm_text(target), norm_text(candidate)
     if not t_n or not c_n:
         return False
-    if t_n == c_n or (len(t_n) >= min_sub and (t_n in c_n or c_n in t_n)):
+    if t_n == c_n or (len(t_n) >= min_sub and len(c_n) >= min_sub and (t_n in c_n or c_n in t_n)):
         return True
     t_l, c_l = norm_lat(target), norm_lat(candidate)
-    return bool(t_l and c_l) and (t_l == c_l or (len(t_l) >= min_sub and (t_l in c_l or c_l in t_l)))
+    return bool(t_l and c_l) and (t_l == c_l or (len(t_l) >= min_sub and len(c_l) >= min_sub and (t_l in c_l or c_l in t_l)))
 
 
 def artist_matches(artist: str, item_artist: str) -> bool:
@@ -460,7 +460,7 @@ def lines_text_match(a_lines: Iterable[LyricLine], b_lines: Iterable[LyricLine])
         for idx, ln in enumerate(lines):
             if idx >= 12:
                 break
-            for tok in re.findall(r"[a-zа-яё0-9]{3,}", (ln.text or "").lower()):
+            for tok in re.findall(r"[^\W_]{3,}", (ln.text or "").lower()):
                 out.add(tok)
         return out
 

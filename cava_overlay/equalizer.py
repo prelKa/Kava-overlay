@@ -3,13 +3,25 @@ from __future__ import annotations
 import colorsys
 import math
 
-import cairo
-from gi.repository import Gtk, GtkLayerShell
+try:
+    import cairo
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("GtkLayerShell", "0.1")
+    from gi.repository import Gtk, GtkLayerShell
+    _BaseWindow = Gtk.Window
+except (ImportError, ValueError):
+    cairo = None  # type: ignore[assignment]
+    Gtk = None  # type: ignore[assignment]
+    GtkLayerShell = None  # type: ignore[assignment]
+    _BaseWindow = object  # type: ignore[assignment,misc]
 
 from .config import APP_SETTINGS, EQ_HEIGHT, GAP_RATIO, clamp
 
 
 _GRAD_CACHE: dict[tuple, tuple[cairo.SurfacePattern, cairo.SurfacePattern]] = {}
+_BAR_2D_CACHE: dict[tuple, cairo.SurfacePattern] = {}
 
 
 def _bake_horizontal_pattern(width: int, s0, s1, s2, alpha: float) -> cairo.SurfacePattern:
@@ -24,6 +36,47 @@ def _bake_horizontal_pattern(width: int, s0, s1, s2, alpha: float) -> cairo.Surf
     pat = cairo.SurfacePattern(surf)
     pat.set_extend(cairo.EXTEND_REPEAT)
     pat.set_filter(cairo.FILTER_NEAREST)
+    return pat
+
+
+def _get_bar_2d_pattern(width: int, height: int, color_fn, vis: float, from_top: bool) -> cairo.SurfacePattern:
+    s0 = tuple(round(c, 2) for c in color_fn(0.0))
+    s1 = tuple(round(c, 2) for c in color_fn(0.5))
+    s2 = tuple(round(c, 2) for c in color_fn(1.0))
+    qv = round(vis, 2)
+    key = (s0, s1, s2, qv, from_top)
+    pat = _BAR_2D_CACHE.get(key)
+    if pat is None:
+        bw, bh = 256, 128
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, bw, bh)
+        gcr = cairo.Context(surf)
+        hgrad = cairo.LinearGradient(0, 0, bw, 0)
+        for t_stop, col in ((0.0, s0), (0.5, s1), (1.0, s2)):
+            hgrad.add_color_stop_rgba(t_stop, col[0], col[1], col[2], 1.0)
+        gcr.set_source(hgrad)
+        gcr.paint()
+        # Subtle fade near the screen edge while keeping bars rich and vibrant
+        vgrad = cairo.LinearGradient(0, 0, 0, bh)
+        if from_top:
+            vgrad.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.50 * qv)
+            vgrad.add_color_stop_rgba(0.32, 1.0, 1.0, 1.0, 0.86 * qv)
+            vgrad.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.98 * qv)
+        else:
+            vgrad.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.98 * qv)
+            vgrad.add_color_stop_rgba(0.68, 1.0, 1.0, 1.0, 0.86 * qv)
+            vgrad.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.50 * qv)
+        gcr.set_operator(cairo.OPERATOR_DEST_IN)
+        gcr.set_source(vgrad)
+        gcr.paint()
+        pat = cairo.SurfacePattern(surf)
+        pat.set_extend(cairo.EXTEND_PAD)
+        pat.set_filter(cairo.FILTER_BILINEAR)
+        if len(_BAR_2D_CACHE) > 24:
+            _BAR_2D_CACHE.clear()
+        _BAR_2D_CACHE[key] = pat
+    mat = cairo.Matrix()
+    mat.scale(256.0 / max(1.0, float(width)), 128.0 / max(1.0, float(height)))
+    pat.set_matrix(mat)
     return pat
 
 
@@ -42,6 +95,50 @@ def _get_wave_gradients(width: int, color_fn, vis: float) -> tuple[cairo.Surface
         _GRAD_CACHE.clear()
     _GRAD_CACHE[key] = (pat_fill, pat_stroke)
     return pat_fill, pat_stroke
+
+
+def _fill_rounded_bar(cr, x: float, y: float, w: float, h: float, r: float) -> None:
+    r = max(0.0, min(r, w * 0.5, h * 0.5))
+    cr.new_sub_path()
+    cr.arc(x + r, y + r, r, math.pi, 1.5 * math.pi)
+    cr.arc(x + w - r, y + r, r, 1.5 * math.pi, 2.0 * math.pi)
+    cr.arc(x + w - r, y + h - r, r, 0.0, 0.5 * math.pi)
+    cr.arc(x + r, y + h - r, r, 0.5 * math.pi, math.pi)
+    cr.close_path()
+    cr.fill()
+
+
+def compute_eq_geometry(
+    mon_w: int,
+    mon_h: int,
+    edge: str,
+    eq_h: float,
+    width_pct: float,
+    pos_f: float,
+    margin: float,
+) -> tuple[int, int, int, int, int, int, int, int]:
+    """Return (x, y, w, h, top_m, bottom_m, left_m, right_m) for an equalizer band."""
+    eff_edge = edge if edge in ("bottom", "top", "left", "right") else "bottom"
+    h_clamped = int(round(clamp(eq_h, 60.0, 520.0)))
+    w_pct = clamp(width_pct, 0.20, 1.0)
+    pos = clamp(pos_f, 0.0, 1.0)
+    if eff_edge in ("left", "right"):
+        eq_len = max(160, int(round(mon_h * w_pct)))
+        edge_m = max(0, min(max(0, mon_w - h_clamped), int(round(margin))))
+        top_m = int(round(clamp(pos * mon_h - eq_len * 0.5, 0.0, max(0.0, mon_h - eq_len))))
+        bottom_m = max(0, mon_h - eq_len - top_m)
+        x = edge_m if eff_edge == "left" else max(0, mon_w - h_clamped - edge_m)
+        left_m = edge_m if eff_edge == "left" else 0
+        right_m = edge_m if eff_edge == "right" else 0
+        return x, top_m, h_clamped, eq_len, top_m, bottom_m, left_m, right_m
+    eq_w = max(160, int(round(mon_w * w_pct)))
+    edge_m = max(0, min(max(0, mon_h - h_clamped), int(round(margin))))
+    left_m = int(round(clamp(pos * mon_w - eq_w * 0.5, 0.0, max(0.0, mon_w - eq_w))))
+    right_m = max(0, mon_w - eq_w - left_m)
+    y = edge_m if eff_edge == "top" else max(0, mon_h - h_clamped - edge_m)
+    top_m = edge_m if eff_edge == "top" else 0
+    bottom_m = edge_m if eff_edge == "bottom" else 0
+    return left_m, y, eq_w, h_clamped, top_m, bottom_m, left_m, right_m
 
 
 def draw_equalizer_bars(
@@ -155,6 +252,7 @@ def draw_equalizer_bars(
 
         segs = _build_segs(pts)
         cr.save()
+        cr.new_path()
         if style == "ribbon":
             off = 18.0 if from_top else -18.0
             pts2 = [(px, max(0.0, min(float(height), py + off * (0.4 + 0.6 * math.sin(idx * 0.22))))) for idx, (px, py) in enumerate(pts)]
@@ -172,6 +270,7 @@ def draw_equalizer_bars(
             cr.fill()
 
         if style in ("wave", "ribbon"):
+            pat_2d = _get_bar_2d_pattern(width, height, color_fn, vis * 0.72, from_top)
             cr.new_sub_path()
             cr.move_to(0.0, base_y)
             cr.line_to(pts[0][0], pts[0][1])
@@ -179,27 +278,28 @@ def draw_equalizer_bars(
                 cr.curve_to(*seg)
             cr.line_to(float(width), base_y)
             cr.close_path()
-            cr.set_source(grad)
+            cr.set_source(pat_2d)
             cr.fill()
 
         cr.new_sub_path()
         cr.move_to(pts[0][0], pts[0][1])
         for seg in segs:
             cr.curve_to(*seg)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
         if style == "line":
             cr.set_source(grad)
-            cr.set_line_width(7.0)
-            cr.set_line_cap(cairo.LINE_CAP_ROUND)
-            cr.set_line_join(cairo.LINE_JOIN_ROUND)
+            cr.set_line_width(8.0)
             cr.stroke_preserve()
             cr.set_source(grad_stroke)
-            cr.set_line_width(2.4)
+            cr.set_line_width(2.5)
             cr.stroke()
         else:
+            cr.set_source(grad)
+            cr.set_line_width(5.5)
+            cr.stroke_preserve()
             cr.set_source(grad_stroke)
-            cr.set_line_width(2.0)
-            cr.set_line_cap(cairo.LINE_CAP_ROUND)
-            cr.set_line_join(cairo.LINE_JOIN_ROUND)
+            cr.set_line_width(2.1)
             cr.stroke()
         cr.restore()
         return
@@ -207,6 +307,38 @@ def draw_equalizer_bars(
     two_pi = 2.0 * math.pi
     half_pi = 0.5 * math.pi
     pi_15 = 1.5 * math.pi
+    cr.new_path()
+
+    if style in ("bars", "blocks"):
+        pat_2d = _get_bar_2d_pattern(width, height, color_fn, vis, from_top)
+        cr.set_source(pat_2d)
+        cr.new_path()
+        for i, val in enumerate(vals):
+            if val <= 0.003:
+                continue
+            bar_h = max(3.0, val * (eq_h - 8.0))
+            x = i * step + (step - bar_w) * 0.5
+            if style == "blocks":
+                cr.rectangle(x, 0.0 if from_top else (height - bar_h), bar_w, bar_h)
+            else:
+                r = min(radius, bar_w * 0.5, bar_h * 0.5)
+                cr.new_sub_path()
+                if from_top:
+                    cr.move_to(x, 0)
+                    cr.line_to(x + bar_w, 0)
+                    cr.arc(x + bar_w - r, bar_h - r, r, 0.0, half_pi)
+                    cr.arc(x + r, bar_h - r, r, half_pi, math.pi)
+                    cr.close_path()
+                else:
+                    y = height - bar_h
+                    cr.arc(x + r, y + r, r, math.pi, pi_15)
+                    cr.arc(x + bar_w - r, y + r, r, pi_15, two_pi)
+                    cr.line_to(x + bar_w, height)
+                    cr.line_to(x, height)
+                    cr.close_path()
+        cr.fill()
+        return
+
     for i, val in enumerate(vals):
         if val <= 0.003:
             continue
@@ -221,31 +353,27 @@ def draw_equalizer_bars(
             echo_h = max(2.0, bar_h * 0.30)
             base_mid = (eq_h * 0.32) if from_top else (height - eq_h * 0.32)
             r = min(radius, bar_w * 0.5, echo_h * 0.5)
-            # Main lobe
             cy = base_mid if from_top else (base_mid - main_h)
-            cr.new_sub_path()
-            cr.arc(x + r, cy + r, r, math.pi, pi_15)
-            cr.arc(x + bar_w - r, cy + r, r, pi_15, two_pi)
-            cr.arc(x + bar_w - r, cy + main_h - r, r, 0.0, half_pi)
-            cr.arc(x + r, cy + main_h - r, r, half_pi, math.pi)
-            cr.close_path()
-            cr.fill()
-            # Reflection lobe
-            cr.set_source_rgba(r_col, g_col, b_col, alpha * 0.36)
+            _fill_rounded_bar(cr, x, cy, bar_w, main_h, r)
+            cr.set_source_rgba(r_col, g_col, b_col, alpha * 0.32)
             ey = (base_mid - echo_h - 3.0) if from_top else (base_mid + 3.0)
-            cr.new_sub_path()
-            cr.arc(x + r, ey + r, r, math.pi, pi_15)
-            cr.arc(x + bar_w - r, ey + r, r, pi_15, two_pi)
-            cr.arc(x + bar_w - r, ey + echo_h - r, r, 0.0, half_pi)
-            cr.arc(x + r, ey + echo_h - r, r, half_pi, math.pi)
-            cr.close_path()
-            cr.fill()
+            _fill_rounded_bar(cr, x, ey, bar_w, echo_h, r)
             continue
 
         if style == "dots":
             dot_r = max(2.2, min(bar_w * 0.55, 7.0))
             dy = (bar_h - dot_r) if from_top else (height - bar_h + dot_r)
-            cr.arc(x + bar_w * 0.5, dy, dot_r, 0, two_pi)
+            dcx = x + bar_w * 0.5
+            glow_r = dot_r * 2.4
+            halo = cairo.RadialGradient(dcx, dy, dot_r * 0.35, dcx, dy, glow_r)
+            halo.add_color_stop_rgba(0.0, r_col, g_col, b_col, alpha * 0.38)
+            halo.add_color_stop_rgba(0.45, r_col, g_col, b_col, alpha * 0.14)
+            halo.add_color_stop_rgba(1.0, r_col, g_col, b_col, 0.0)
+            cr.set_source(halo)
+            cr.arc(dcx, dy, glow_r, 0, two_pi)
+            cr.fill()
+            cr.set_source_rgba(min(1.0, r_col + 0.14), min(1.0, g_col + 0.14), min(1.0, b_col + 0.14), min(1.0, alpha * 1.05))
+            cr.arc(dcx, dy, dot_r, 0, two_pi)
             cr.fill()
             continue
 
@@ -254,71 +382,44 @@ def draw_equalizer_bars(
             seg_gap = max(2.0, seg_h * 0.45)
             pitch = seg_h + seg_gap
             n_seg = max(1, int(bar_h / pitch))
+            seg_r = min(1.8, seg_h * 0.35, bar_w * 0.35)
             for si in range(n_seg):
                 sy = (si * pitch) if from_top else (height - (si + 1) * pitch + seg_gap)
-                cr.set_source_rgba(r_col, g_col, b_col, min(0.95, alpha * (0.68 + 0.32 * (si / max(1, n_seg)))))
-                cr.rectangle(x, sy, bar_w, seg_h)
-                cr.fill()
+                is_top = si == n_seg - 1
+                frac_s = si / max(1, n_seg)
+                sa = min(0.98, alpha * (0.45 + 0.55 * frac_s))
+                if is_top:
+                    cr.set_source_rgba(min(1.0, r_col + 0.22), min(1.0, g_col + 0.22), min(1.0, b_col + 0.22), sa)
+                else:
+                    cr.set_source_rgba(r_col, g_col, b_col, sa)
+                _fill_rounded_bar(cr, x, sy, bar_w, seg_h, seg_r)
             continue
 
         if style == "peaks":
             stem_w = max(1.6, min(3.0, bar_w * 0.28))
             sx = x + (bar_w - stem_w) * 0.5
-            cr.set_source_rgba(r_col, g_col, b_col, alpha * 0.48)
+            cr.set_source_rgba(r_col, g_col, b_col, alpha * 0.42)
             if from_top:
                 cr.rectangle(sx, 0.0, stem_w, max(2.0, bar_h - 4.0))
                 cr.fill()
-                cr.set_source_rgba(min(1.0, r_col + 0.25), min(1.0, g_col + 0.25), min(1.0, b_col + 0.25), min(1.0, alpha * 1.1))
-                cr.rectangle(x, max(0.0, bar_h - 3.5), bar_w, 3.5)
+                cr.set_source_rgba(min(1.0, r_col + 0.28), min(1.0, g_col + 0.28), min(1.0, b_col + 0.28), min(1.0, alpha * 1.1))
+                _fill_rounded_bar(cr, x, max(0.0, bar_h - 3.5), bar_w, 3.5, 1.4)
             else:
                 y = height - bar_h
                 cr.rectangle(sx, y + 4.0, stem_w, max(2.0, bar_h - 4.0))
                 cr.fill()
-                cr.set_source_rgba(min(1.0, r_col + 0.25), min(1.0, g_col + 0.25), min(1.0, b_col + 0.25), min(1.0, alpha * 1.1))
-                cr.rectangle(x, y, bar_w, 3.5)
-            cr.fill()
-            continue
-
-        if style == "blocks":
-            if from_top:
-                cr.rectangle(x, 0.0, bar_w, bar_h)
-            else:
-                cr.rectangle(x, height - bar_h, bar_w, bar_h)
-            cr.fill()
+                cr.set_source_rgba(min(1.0, r_col + 0.28), min(1.0, g_col + 0.28), min(1.0, b_col + 0.28), min(1.0, alpha * 1.1))
+                _fill_rounded_bar(cr, x, y, bar_w, 3.5, 1.4)
             continue
 
         if style == "capsules":
             cap_h = max(bar_w, bar_h * 0.65)
             cy = (bar_h - cap_h) if from_top else (height - bar_h)
-            r = min(bar_w * 0.5, cap_h * 0.5)
-            cr.new_sub_path()
-            cr.arc(x + r, cy + r, r, math.pi, pi_15)
-            cr.arc(x + bar_w - r, cy + r, r, pi_15, two_pi)
-            cr.arc(x + bar_w - r, cy + cap_h - r, r, 0.0, half_pi)
-            cr.arc(x + r, cy + cap_h - r, r, half_pi, math.pi)
-            cr.close_path()
-            cr.fill()
+            _fill_rounded_bar(cr, x, cy, bar_w, cap_h, min(bar_w * 0.5, cap_h * 0.5))
             continue
 
-        r = min(radius, bar_w * 0.5, bar_h * 0.5)
-        cr.new_sub_path()
-        if from_top:
-            cr.move_to(x, 0)
-            cr.line_to(x + bar_w, 0)
-            cr.arc(x + bar_w - r, bar_h - r, r, 0.0, half_pi)
-            cr.arc(x + r, bar_h - r, r, half_pi, math.pi)
-            cr.close_path()
-        else:
-            y = height - bar_h
-            cr.arc(x + r, y + r, r, math.pi, pi_15)
-            cr.arc(x + bar_w - r, y + r, r, pi_15, two_pi)
-            cr.line_to(x + bar_w, height)
-            cr.line_to(x, height)
-            cr.close_path()
-        cr.fill()
 
-
-class TopEqualizerOverlay(Gtk.Window):
+class TopEqualizerOverlay(_BaseWindow):
 
     def __init__(self, parent, monitor, primary_geom=None, from_top: bool | None = None, is_primary: bool = False) -> None:
         super().__init__(type=Gtk.WindowType.TOPLEVEL)
@@ -373,47 +474,39 @@ class TopEqualizerOverlay(Gtk.Window):
         self._eq_height = eq_h
         w_pct = max(0.20, min(1.0, float(APP_SETTINGS.get(f"{prefix}eq_width_pct", 1.0))))
         pos_f = max(0.0, min(1.0, float(APP_SETTINGS.get(f"{prefix}eq_x", 0.5))))
+        margin_val = int(APP_SETTINGS.get(f"{prefix}eq_margin", 0))
 
-        layout_key = (edge, eq_h, w_pct, pos_f, int(APP_SETTINGS.get(self._eq_key("eq_margin") if hasattr(self, "_eq_key") else f"{prefix}eq_margin", 0)))
+        layout_key = (edge, eq_h, w_pct, pos_f, margin_val)
         if getattr(self, "_last_layout_key", None) == layout_key:
             self.queue_draw()
             return
         self._last_layout_key = layout_key
 
+        _x, _y, rw, rh, top_m, bottom_m, left_m, right_m = compute_eq_geometry(
+            self._mon_w, self._mon_h, edge, eq_h, w_pct, pos_f, margin_val
+        )
         if edge in ("left", "right"):
-            eq_len = max(160, int(round(self._mon_h * w_pct)))
-            edge_margin = max(0, min(max(0, self._mon_w - eq_h), int(APP_SETTINGS.get(f"{prefix}eq_margin", 0))))
-            center_y = pos_f * self._mon_h
-            top_m = int(round(max(0.0, min(self._mon_h - eq_len, center_y - eq_len * 0.5))))
-            bottom_m = max(0, self._mon_h - eq_len - top_m)
-
             GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.TOP, True)
             GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.BOTTOM, True)
             GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.LEFT, edge == "left")
             GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.RIGHT, edge == "right")
             GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, top_m)
             GtkLayerShell.set_margin(self, GtkLayerShell.Edge.BOTTOM, bottom_m)
-            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.LEFT, edge_margin if edge == "left" else 0)
-            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.RIGHT, edge_margin if edge == "right" else 0)
-            self.set_size_request(eq_h, -1)
-            self.resize(eq_h, eq_len)
+            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.LEFT, left_m)
+            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.RIGHT, right_m)
+            self.set_size_request(rw, -1)
+            self.resize(rw, rh)
         else:
-            eq_w = max(160, int(round(self._mon_w * w_pct)))
-            edge_margin = max(0, min(max(0, self._mon_h - eq_h), int(APP_SETTINGS.get(f"{prefix}eq_margin", 0))))
-            center_x = pos_f * self._mon_w
-            left_m = int(round(max(0.0, min(self._mon_w - eq_w, center_x - eq_w * 0.5))))
-            right_m = max(0, self._mon_w - eq_w - left_m)
-
             GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.TOP, edge == "top")
             GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.BOTTOM, edge == "bottom")
             GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.LEFT, True)
             GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.RIGHT, True)
-            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, edge_margin if edge == "top" else 0)
-            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.BOTTOM, edge_margin if edge == "bottom" else 0)
+            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, top_m)
+            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.BOTTOM, bottom_m)
             GtkLayerShell.set_margin(self, GtkLayerShell.Edge.LEFT, left_m)
             GtkLayerShell.set_margin(self, GtkLayerShell.Edge.RIGHT, right_m)
-            self.set_size_request(-1, eq_h)
-            self.resize(eq_w, eq_h)
+            self.set_size_request(-1, rh)
+            self.resize(rw, rh)
         self.queue_draw()
 
     def apply_click_through(self, *_args) -> bool:

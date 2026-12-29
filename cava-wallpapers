@@ -19,6 +19,16 @@ IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 
 
 def detect_wallpaper_dir():
+    try:
+        here = os.path.dirname(os.path.realpath(__file__))
+        installed = os.path.expanduser("~/.local/share/cava-overlay")
+        for p in (here, installed):
+            if os.path.isdir(os.path.join(p, "cava_overlay")) and p not in sys.path:
+                sys.path.insert(0, p)
+        from cava_overlay.config import detect_wallpaper_dir as _cfg_detect
+        return _cfg_detect()
+    except Exception:
+        pass
     for cand in ("~/Изображения/Wallpapers", "~/Pictures/Wallpapers"):
         p = os.path.expanduser(cand)
         if os.path.isdir(p):

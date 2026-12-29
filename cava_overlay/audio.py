@@ -14,6 +14,7 @@ class AudioCapture:
         self.bars = bars
         self.values: list[float] = [0.0] * bars
         self.proc: subprocess.Popen[bytes] | None = None
+        self._buf = bytearray()
         self._tap_lock = threading.Lock()
         self._tap_running = False
         self._last_tap_check = 0.0
@@ -171,6 +172,7 @@ class AudioCapture:
     def start(self) -> None:
         if self.proc is not None and self.proc.poll() is None:
             return
+        self._buf.clear()
         try:
             self.proc = subprocess.Popen(
                 ["cava", "-p", CAVA_CONF],
@@ -186,12 +188,27 @@ class AudioCapture:
 
     def stop(self) -> None:
         self.values = [0.0] * self.bars
-        if self.proc is not None and self.proc.poll() is None:
-            try:
-                self.proc.terminate()
-            except OSError:
-                pass
+        self._buf.clear()
+        proc = self.proc
         self.proc = None
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=0.4)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=0.4)
+                    except Exception:
+                        pass
+                except OSError:
+                    pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
 
     def read_latest(self) -> bool:
         if self.proc is None or self.proc.stdout is None:
@@ -200,26 +217,31 @@ class AudioCapture:
             fd = self.proc.stdout.fileno()
         except ValueError:
             return False
-        latest: bytes | None = None
         bars = self.bars
+        eof = False
         while True:
             r, _, _ = select.select([fd], [], [], 0)
             if not r:
                 break
             try:
-                chunk = os.read(fd, bars * 8)
+                chunk = os.read(fd, bars * 16)
             except BlockingIOError:
                 break
             except OSError:
-                return False
-            if not chunk:
+                eof = True
                 break
-            if len(chunk) >= bars:
-                offset = len(chunk) - (len(chunk) % bars) - bars
-                if offset >= 0:
-                    latest = chunk[offset : offset + bars]
-        if latest is None:
+            if not chunk:
+                eof = True
+                break
+            self._buf.extend(chunk)
+        if eof and self.proc.poll() is not None:
+            self.stop()
+        n_frames = len(self._buf) // bars
+        if n_frames <= 0:
             return False
+        start = (n_frames - 1) * bars
+        latest = bytes(self._buf[start : start + bars])
+        del self._buf[: n_frames * bars]
         inv = 1.0 / 255.0
         for i in range(bars):
             self.values[i] = latest[i] * inv

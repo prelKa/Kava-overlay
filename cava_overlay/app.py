@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-from bisect import bisect_right
-from collections import deque
+from collections import OrderedDict, deque
 import json
-import math
 import os
 import random
 import shutil
@@ -24,6 +22,7 @@ gi.require_version("PangoCairo", "1.0")
 gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import Gdk, GLib, Gtk, GtkLayerShell  # noqa: E402
 
+from .audio import AudioCapture  # noqa: E402
 from .config import (  # noqa: E402
     APP_SETTINGS,
     BARS,
@@ -38,33 +37,48 @@ from .config import (  # noqa: E402
     get_track_sync_offset_ms,
     load_settings,
     log,
+    replace_settings,
+    save_settings,
     set_track_sync_offset_ms,
     setup_logging,
     to_pastel,
 )
-from .ide_sync import broadcast_eq, broadcast_ide_prefs, has_ws_clients, sync_vscodium_doki_theme  # noqa: E402
+from .equalizer import TopEqualizerOverlay, compute_eq_geometry, draw_equalizer_bars  # noqa: E402
 from .i18n import tr  # noqa: E402
-from .lyrics_fetcher import fetch_synced_lyrics
+from .ide_sync import broadcast_eq, broadcast_ide_prefs, ensure_ws_server, has_ws_clients, sync_vscodium_doki_theme  # noqa: E402
+from .layout_editor import LayoutEditor  # noqa: E402
+from .lyrics_fetcher import fetch_synced_lyrics  # noqa: E402
 from .lyrics_models import LyricsResult  # noqa: E402
-from .audio import AudioCapture
+from .lyrics_sync import LyricsSyncEngine  # noqa: E402
 from .mpris import (  # noqa: E402
     MprisWatcher,
     is_browser_player,
     is_non_music_video_url,
     normalize_mpris_artist_title,
 )
-from .spotify import detect_persona_mode, fetch_track_year  # noqa: E402
 from .pill import LyricsBar  # noqa: E402
-from .equalizer import TopEqualizerOverlay, draw_equalizer_bars
-from .layout_editor import LayoutEditor
-from .transitions import draw_wallpaper_transition
-from .wallpaper import (
+from .spotify import detect_persona_mode, fetch_track_year  # noqa: E402
+from .transitions import draw_wallpaper_transition  # noqa: E402
+from .wallpaper import (  # noqa: E402
     apply_wallpaper,
     extract_palette,
-    load_cover_surface,
-    make_blurred_top_surface,
+    load_wallpaper_surfaces,
     pick_matching_wallpaper,
 )
+
+_LAYOUT_SYNC_KEYS = (
+    "pill_x", "pill_y", "pill_y_offset", "pill_scale", "pill_max_width",
+    "pill_custom_scale", "pill_custom_width", "pill_style",
+    "eq_edge", "eq_height", "eq_width_pct", "eq_x", "eq_margin",
+    "sec_eq_edge", "sec_eq_height", "sec_eq_width_pct", "sec_eq_x", "sec_eq_margin",
+)
+
+
+def _lru_put(cache: OrderedDict, key, value, maxsize: int) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > maxsize:
+        cache.popitem(last=False)
 
 
 def _format_source_label(source: str) -> str:
@@ -97,32 +111,21 @@ class CavaOverlay(Gtk.Window):
         self.cur_stops = [list(c) for c in DEFAULT_STOPS]
         self.target_stops = [list(c) for c in DEFAULT_STOPS]
 
-        self.art_cache: dict = {}
-        self.lyrics_cache: dict[tuple[str, int], LyricsResult] = {}
-        self.year_cache: dict[str, str] = {}
+        self.art_cache: OrderedDict = OrderedDict()
+        self.lyrics_cache: OrderedDict[tuple, LyricsResult] = OrderedDict()
+        self.year_cache: OrderedDict[str, str] = OrderedDict()
         self.lyrics_result = LyricsResult(lines=[], is_synced=True)
         self.lyrics_times: list[float] = []
+        self.sync = LyricsSyncEngine()
 
-        self.auto_sync_offset = 0.0
-        self._auto_sync_target = 0.0
-        self._vocal_hist: deque[tuple[float, float]] = deque(maxlen=900)
-        self._onset_bins = [0.0] * 65
-        self._onset_used: set[int] = set()
-        self._onset_deltas: list[float] = []
-        self._onset_good_hits = 0
         self.track_sync_offset_ms = 0
-        self._vocal_ema = 0.0
-        self._synth_lag = 0.0
-        self._synth_pos = 0.0
-        self._synth_rate = 1.0
-        self._last_synth_pos = 0.0
         self._paused_at: float | None = None
-        self._last_lyric_snap = None
         self._lyrics_loading = False
 
         self.current_track_label = ""
         self.current_track_id = ""
         self.current_track_key = None
+        self.current_track_duration = 0.0
         self.current_persona_mode: str | None = None
         self.recent_wallpapers: deque[str] = deque(maxlen=40)
         self.current_wp_name = ""
@@ -131,8 +134,6 @@ class CavaOverlay(Gtk.Window):
         self._last_cfg_check = 0.0
         self._cfg_mtime = 0.0
         self._ws_eq_tick = 0
-        self._cur_lyric_key = None
-        self._cur_line_times: list[float | None] = [None, None, None, None, None]
 
         self.mon_w = 1920
         self.mon_h = 1080
@@ -150,6 +151,7 @@ class CavaOverlay(Gtk.Window):
         self._prev_dirty_eq_h = 0
         self._sec_dirty_h = 0
         self._eq_tick = 0
+        self._mon_switch_tid: int | None = None
 
         screen = self.get_screen()
         visual = screen.get_rgba_visual()
@@ -210,6 +212,12 @@ class CavaOverlay(Gtk.Window):
                     self.secondary_overlays.append(sec)
         self.lyrics_bar.has_secondary_mon = bool(self.secondary_overlays)
 
+        if any(
+            APP_SETTINGS.get(k, True)
+            for k in ("ide_eq_enabled", "codium_doki_sync", "ide_wp_enabled", "ide_sticker_enabled")
+        ):
+            ensure_ws_server()
+
         self.connect("draw", self.on_draw)
         self.connect("realize", self.apply_click_through)
         self.connect("map-event", self.apply_click_through)
@@ -260,20 +268,21 @@ class CavaOverlay(Gtk.Window):
             self.audio.values = [0.0] * BARS
         self.lyrics_bar.mark_dirty()
 
-    def _on_seek(self, _pos_s: float) -> None:
-        self._vocal_hist.clear()
-        self._synth_pos = float(_pos_s)
-        self._synth_rate = 1.0
-        self._last_synth_pos = float(_pos_s)
+    def _on_seek(self, pos_s: float) -> None:
+        self.sync.on_seek(pos_s)
         self.lyrics_bar.mark_dirty()
 
     def _on_spotify_vanished(self) -> None:
         self.lyrics_result = LyricsResult(lines=[], is_synced=True)
         self.lyrics_times = []
         self.current_track_label = ""
+        self.current_track_id = ""
+        self.current_track_key = None
         self._paused_at = None
-        self._last_lyric_snap = None
+        self._lyrics_loading = False
+        self.sync.reset_for_track()
         self.audio.stop()
+        self.lyrics_bar.set_cover_surface(None)
         self.lyrics_bar.mark_dirty()
 
     def media_control(self, action: str) -> None:
@@ -313,9 +322,9 @@ class CavaOverlay(Gtk.Window):
             if self.main_eq is not None:
                 self.main_eq.hide()
             self.lyrics_bar.hide()
-        else:
-            if idx - 1 < len(self.secondary_overlays):
-                self.secondary_overlays[idx - 1].hide()
+        elif idx - 1 < len(self.secondary_overlays):
+            self.secondary_overlays[idx - 1].hide()
+
         ed = LayoutEditor(self, mons[idx], monitor_idx=idx, n_monitors=len(mons))
         if initial_panel in ("themes", "pill", "eq"):
             ed._inspector_target = initial_panel
@@ -336,7 +345,7 @@ class CavaOverlay(Gtk.Window):
         idx = max(0, min(len(mons) - 1, int(monitor_idx)))
         if self._layout_editor is not None and self._layout_editor.monitor_idx == idx:
             return
-        if getattr(self, "_mon_switch_tid", None) is not None:
+        if self._mon_switch_tid is not None:
             GLib.source_remove(self._mon_switch_tid)
 
         def _do_switch() -> bool:
@@ -374,14 +383,42 @@ class CavaOverlay(Gtk.Window):
             self.lyrics_bar.show()
             self.lyrics_bar.mark_dirty()
 
-    def nudge_track_sync(self, delta_ms: int) -> int:
+    def nudge_track_sync(self, delta_ms: int, toast: bool = True) -> int:
         if not self.current_track_id:
             return 0
         new_val = set_track_sync_offset_ms(self.current_track_id, self.track_sync_offset_ms + delta_ms)
         self.track_sync_offset_ms = new_val
         log.info("Per-track sync offset for %s: %+dms", self.current_track_id, new_val)
+        if toast:
+            ms_u = tr("ms_unit")
+            self.lyrics_bar.show_hud_toast(f"{new_val:+d} {ms_u}")
         self.lyrics_bar.mark_dirty()
         return new_val
+
+    def set_track_sync_exact(self, offset_ms: int) -> int:
+        if not self.current_track_id:
+            return 0
+        new_val = set_track_sync_offset_ms(self.current_track_id, offset_ms)
+        self.track_sync_offset_ms = new_val
+        ms_u = tr("ms_unit")
+        self.lyrics_bar.show_hud_toast(f"{new_val:+d} {ms_u}")
+        self.lyrics_bar.mark_dirty()
+        return new_val
+
+    def promote_track_sync_to_global(self) -> int:
+        eff_auto = int(round(self.sync.auto_sync_offset * 1000.0)) if self.track_sync_offset_ms == 0 else 0
+        add_ms = self.track_sync_offset_ms if self.track_sync_offset_ms != 0 else eff_auto
+        if add_ms == 0:
+            return int(round(float(APP_SETTINGS.get("sync_offset_ms", 0))))
+        new_g = max(-1500, min(1500, int(round(float(APP_SETTINGS.get("sync_offset_ms", 0)) + add_ms))))
+        APP_SETTINGS["sync_offset_ms"] = new_g
+        save_settings(APP_SETTINGS, immediate=True)
+        if self.current_track_id and self.track_sync_offset_ms != 0:
+            self.track_sync_offset_ms = set_track_sync_offset_ms(self.current_track_id, 0)
+        ms_u = tr("ms_unit")
+        self.lyrics_bar.show_hud_toast(tr("global_sync_saved", val=f"{new_g:+d} {ms_u}"))
+        self.lyrics_bar.mark_dirty()
+        return new_g
 
     def update_metadata(self, meta: dict) -> None:
         art_url = meta.get("mpris:artUrl") or ""
@@ -396,6 +433,7 @@ class CavaOverlay(Gtk.Window):
         track_key = (track_id, art_url) if is_spotify else (track_id, artist, title, art_url)
         if (not title and not artist) or (is_spotify and not art_url) or track_key == self.current_track_key:
             return
+
         self.current_track_key = track_key
         self.current_track_id = sync_id
         self.current_track_duration = float(length_s)
@@ -412,7 +450,7 @@ class CavaOverlay(Gtk.Window):
         if sync_id not in self.year_cache:
             def year_worker() -> None:
                 yr = fetch_track_year(meta, track_id)
-                self.year_cache[sync_id] = yr
+                _lru_put(self.year_cache, sync_id, yr, 128)
                 if yr and self.current_track_key == track_key:
                     GLib.idle_add(self._set_track_year, track_key, base_label, yr)
 
@@ -420,6 +458,7 @@ class CavaOverlay(Gtk.Window):
 
         lyrics_key = (track_id, artist, title, length_s)
         if lyrics_key in self.lyrics_cache:
+            self.lyrics_cache.move_to_end(lyrics_key)
             self._lyrics_loading = False
             self.set_lyrics(self.lyrics_cache[lyrics_key])
         else:
@@ -431,7 +470,7 @@ class CavaOverlay(Gtk.Window):
                 if self.current_track_key != track_key:
                     return
                 res = fetch_synced_lyrics(artist, title, album, length_s, track_id=track_id)
-                self.lyrics_cache[lyrics_key] = res
+                _lru_put(self.lyrics_cache, lyrics_key, res, 64)
                 if self.current_track_key == track_key:
                     def _apply(r=res) -> bool:
                         if self.current_track_key == track_key:
@@ -448,10 +487,10 @@ class CavaOverlay(Gtk.Window):
         def wp_worker() -> None:
             if not art_url or is_non_music_video_url(url_str):
                 if not art_url:
+                    GLib.idle_add(self.lyrics_bar.set_cover_surface, None)
                     GLib.idle_add(self.set_target_palette, DEFAULT_STOPS)
                 return
             try:
-                # Ignore brief browser hover previews before switching wallpapers or IDE themes.
                 delay = 1.2 if is_browser_player(player_hint) else 0.15
                 time.sleep(delay)
                 if self.current_track_key != track_key:
@@ -459,13 +498,15 @@ class CavaOverlay(Gtk.Window):
                 if is_browser_player(player_hint) and not self.spotify.playing:
                     return
                 if art_url in self.art_cache:
-                    raw, pastel, cover_lum = self.art_cache[art_url]
+                    self.art_cache.move_to_end(art_url)
+                    raw, pastel, cover_lum, cover_surf = self.art_cache[art_url]
                 else:
-                    raw, cover_lum = extract_palette(art_url, return_luma=True)
+                    raw, cover_lum, cover_surf = extract_palette(art_url, return_luma=True, return_cover=True)
                     pastel = [to_pastel(c) for c in raw]
-                    self.art_cache[art_url] = (raw, pastel, cover_lum)
+                    _lru_put(self.art_cache, art_url, (raw, pastel, cover_lum, cover_surf), 64)
                 if self.current_track_key != track_key:
                     return
+                GLib.idle_add(self.lyrics_bar.set_cover_surface, cover_surf)
                 GLib.idle_add(self.set_target_palette, pastel)
                 if (
                     APP_SETTINGS.get("codium_doki_sync", True)
@@ -480,8 +521,7 @@ class CavaOverlay(Gtk.Window):
                 wp_path = pick_matching_wallpaper(raw, self.recent_wallpapers, cover_lum=cover_lum)
                 if wp_path and self.current_track_key == track_key:
                     self.recent_wallpapers.append(wp_path)
-                    new_surf = load_cover_surface(wp_path, self.mon_w, self.mon_h)
-                    blur_surf = make_blurred_top_surface(wp_path, self.mon_w, self.mon_h)
+                    new_surf, blur_surf = load_wallpaper_surfaces(wp_path, self.mon_w, self.mon_h)
                     if self.current_track_key == track_key:
                         GLib.idle_add(self.lyrics_bar.set_blur_surface, blur_surf, self.mon_w)
                         GLib.idle_add(self.start_wallpaper_transition, new_surf, wp_path)
@@ -517,22 +557,11 @@ class CavaOverlay(Gtk.Window):
             is_synced=res.is_synced,
             is_word_synced=res.is_word_synced,
             source=res.source,
+            alternatives=list(res.alternatives) if res.alternatives else [res],
         )
         self.lyrics_times = [ln.start for ln in lines]
-        self.auto_sync_offset = 0.0
-        self._auto_sync_target = 0.0
-        self._vocal_hist.clear()
-        self._onset_bins = [0.0] * 65
-        self._onset_used.clear()
-        self._onset_deltas.clear()
-        self._onset_good_hits = 0
-        self._vocal_ema = 0.0
-        self._synth_lag = 0.0
-        self._synth_pos = 0.0
-        self._synth_rate = 1.0
-        self._last_synth_pos = 0.0
-        self._paused_at: float | None = None
-        self._last_lyric_snap = None
+        self._paused_at = None
+        self.sync.reset_for_track()
         self.lyrics_bar.mark_dirty()
         return False
 
@@ -558,8 +587,7 @@ class CavaOverlay(Gtk.Window):
     def apply_manual_wallpaper(self, wp_path: str) -> None:
         def worker() -> None:
             try:
-                new_surf = load_cover_surface(wp_path, self.mon_w, self.mon_h)
-                blur_surf = make_blurred_top_surface(wp_path, self.mon_w, self.mon_h)
+                new_surf, blur_surf = load_wallpaper_surfaces(wp_path, self.mon_w, self.mon_h)
                 GLib.idle_add(self.lyrics_bar.set_blur_surface, blur_surf, self.mon_w)
                 GLib.idle_add(self.start_wallpaper_transition, new_surf, wp_path)
             except Exception as exc:
@@ -660,281 +688,30 @@ class CavaOverlay(Gtk.Window):
             if has_ws_clients():
                 broadcast_ide_prefs()
             return
+
         old_ts = APP_SETTINGS.get("clear_cache_ts", 0)
         old_top = APP_SETTINGS.get("lyrics_on_top", False)
         old_lp = APP_SETTINGS.get("use_lyricsplus", True)
-        old_eq_h = int(APP_SETTINGS.get("eq_height", EQ_HEIGHT))
-        APP_SETTINGS.clear()
-        APP_SETTINGS.update(load_settings())
-        new_eq_h = max(80, int(APP_SETTINGS.get("eq_height", EQ_HEIGHT)))
-        if new_eq_h != old_eq_h:
-            targets = ([self.main_eq] if self.main_eq is not None else []) + self.secondary_overlays
-            for ov in targets:
-                ov.apply_layout()
-        new_top = APP_SETTINGS.get("lyrics_on_top", False)
-        if new_top != old_top:
-            GtkLayerShell.set_layer(
-                self.lyrics_bar,
-                GtkLayerShell.Layer.TOP if new_top else GtkLayerShell.Layer.BOTTOM,
-            )
+        old_layout = tuple(APP_SETTINGS.get(k) for k in _LAYOUT_SYNC_KEYS)
+
+        replace_settings(load_settings())
+
+        new_layout = tuple(APP_SETTINGS.get(k) for k in _LAYOUT_SYNC_KEYS)
+        if new_layout != old_layout or APP_SETTINGS.get("lyrics_on_top", False) != old_top:
+            self.apply_layout_live()
+
         if APP_SETTINGS.get("clear_cache_ts", 0) != old_ts or APP_SETTINGS.get("use_lyricsplus", True) != old_lp:
             self.lyrics_cache.clear()
             self.current_track_key = None
             self.spotify.refresh_state()
+
+        if APP_SETTINGS.get("ide_eq_enabled", True):
+            ensure_ws_server()
         if has_ws_clients():
             broadcast_ide_prefs()
         self.lyrics_bar.mark_dirty()
         self._need_full_redraw = True
         self.queue_draw()
-
-    def _update_auto_sync(self, raw_pos: float) -> None:
-        if (
-            not self.lyrics_result.is_synced
-            or not self.lyrics_result.lines
-            or self.lyrics_result.is_word_synced
-            or self.lyrics_result.source == "spotify-line"
-        ):
-            return
-        min_hits = 3
-        max_abs = 0.30
-
-        vals = self.audio.values
-        vocal_e = max(0.0, (sum(vals[20:46]) / 26.0) - 0.35 * (sum(vals[0:10]) / 10.0))
-        self._vocal_hist.append((raw_pos, vocal_e))
-        if len(self._vocal_hist) < 40:
-            self.auto_sync_offset += (self._auto_sync_target - self.auto_sync_offset) * 0.04
-            return
-
-        lines = self.lyrics_result.lines
-        idx_hi = bisect_right(self.lyrics_times, raw_pos - 0.85) - 1
-        if 0 <= idx_hi < len(lines) and idx_hi not in self._onset_used:
-            t_i, txt_i = lines[idx_hi].start, lines[idx_hi].text
-            prev_t = lines[idx_hi - 1].start if idx_hi > 0 else 0.0
-            prev_txt = lines[idx_hi - 1].text if idx_hi > 0 else ""
-            if txt_i and ((idx_hi == 0 and t_i >= 1.5) or (t_i - prev_t >= 4.0) or not prev_txt):
-                self._onset_used.add(idx_hi)
-                hist = [p for p in self._vocal_hist if t_i - 1.10 <= p[0] <= t_i + 1.05]
-                if len(hist) >= 35:
-                    ht = [p[0] for p in hist]
-                    hv = [p[1] for p in hist]
-                    curve = [0.0] * 65
-                    for b in range(65):
-                        tc = t_i + (-0.80 + b * 0.025)
-                        lo_b = bisect_right(ht, tc - 0.25)
-                        hi_b = bisect_right(ht, tc - 0.03)
-                        lo_a = bisect_right(ht, tc)
-                        hi_a = bisect_right(ht, tc + 0.22)
-                        if hi_b > lo_b and hi_a > lo_a:
-                            e_before = sum(hv[lo_b:hi_b]) / (hi_b - lo_b)
-                            e_after = sum(hv[lo_a:hi_a]) / (hi_a - lo_a)
-                            curve[b] = max(0.0, e_after - e_before)
-                    pk = max(curve)
-                    mean_c = sum(curve) / 65.0
-                    if pk > 0.03 and pk > mean_c * 2.8:
-                        hit_b = max(range(65), key=lambda b: curve[b])
-                        hit_delta = -0.80 + hit_b * 0.025
-                        self._onset_deltas.append(hit_delta)
-                        for b in range(65):
-                            self._onset_bins[b] += curve[b] / pk
-                        self._onset_good_hits += 1
-                        if self._onset_good_hits >= min_hits:
-                            sorted_d = sorted(self._onset_deltas)
-                            med_d = sorted_d[len(sorted_d) // 2]
-                            agree = sum(1 for d in sorted_d if abs(d - med_d) <= 0.16)
-                            if agree >= max(3, (len(sorted_d) + 1) // 2):
-                                new_tgt = max(-max_abs, min(0.08, -med_d))
-                                if abs(new_tgt - self._auto_sync_target) >= 0.04:
-                                    self._auto_sync_target = new_tgt
-                                    log.info(
-                                        "Auto-sync adjusted (%s): %+dms (hits=%d agree=%d)",
-                                        self.lyrics_result.source,
-                                        int(round(new_tgt * 1000.0)),
-                                        self._onset_good_hits,
-                                        agree,
-                                    )
-
-        self.auto_sync_offset += (self._auto_sync_target - self.auto_sync_offset) * 0.04
-
-    def _current_lyric_info(self, now: float):
-        lines = self.lyrics_result.lines
-        if not self.spotify.playing or not lines:
-            bar = self.lyrics_bar
-            if self.current_track_label and (bar.expanded or bar.settings_mode):
-                if not lines:
-                    if bar.settings_mode or bar._pointer_over or self._lyrics_loading:
-                        self._cur_lyric_key = ("idle", self.current_track_id)
-                        return True, 0.0, "", [], 0.0, ["", ""], ["", "", ""], "", [], 0.0
-                    last_t = max(self._paused_at or 0.0, getattr(bar, "_last_interact_t", 0.0))
-                    if (now - last_t) < 12.0:
-                        self._cur_lyric_key = ("idle", self.current_track_id)
-                        return True, 0.0, "", [], 0.0, ["", ""], ["", "", ""], "", [], 0.0
-            if not self.spotify.playing and self.current_track_label and self._last_lyric_snap is not None:
-                if bar.settings_mode or bar._pointer_over:
-                    return self._last_lyric_snap
-                if self._paused_at is None:
-                    self._paused_at = now
-                last_t = max(self._paused_at, getattr(bar, "_last_interact_t", 0.0))
-                grace = 12.0 if bar.expanded else 4.0
-                if (now - last_t) < grace:
-                    return self._last_lyric_snap
-            self._cur_lyric_key = None
-            return False, 0.0, "", [], 0.0, ["", ""], ["", "", ""], "", [], 0.0
-
-        base_lead = 0.0 if self.lyrics_result.is_word_synced else -0.18
-        now_pos = (
-            self.spotify.current_position(now)
-            + base_lead
-            + self.auto_sync_offset
-            + ((float(APP_SETTINGS.get("sync_offset_ms", 0)) + self.track_sync_offset_ms) / 1000.0)
-        )
-        idx = bisect_right(self.lyrics_times, now_pos) - 1
-        line_changed = idx != getattr(self, "_prev_lyric_idx", -1)
-        if not self.lyrics_result.is_word_synced and self.audio.values:
-            dt_s = max(0.0, min(0.08, now_pos - self._last_synth_pos))
-            self._last_synth_pos = now_pos
-            vals = self.audio.values
-            v_now = max(0.0, (sum(vals[16:46]) / 30.0) - 0.36 * (sum(vals[0:8]) / 8.0))
-            self._vocal_ema = (self._vocal_ema * 0.96 + v_now * 0.04) if self._vocal_ema > 0.005 else v_now
-            if self._vocal_ema > 0.022:
-                ratio = v_now / self._vocal_ema
-                if ratio < 0.58:
-                    tgt_rate = 0.22
-                elif ratio < 0.85:
-                    tgt_rate = 0.65
-                else:
-                    tgt_rate = min(1.04, 0.88 + (ratio - 0.85) * 0.32)
-            else:
-                tgt_rate = 0.96
-            if line_changed:
-                self._prev_lyric_idx = idx
-                line_start = lines[idx].start if (0 <= idx < len(lines)) else now_pos
-                self._synth_pos = max(0.0, min(now_pos, line_start))
-                self._synth_rate = min(0.75, tgt_rate)
-            elif dt_s > 0.0:
-                self._synth_rate += (tgt_rate - self._synth_rate) * (1.0 - math.exp(-dt_s * 8.0))
-                self._synth_pos += dt_s * self._synth_rate
-                err = now_pos - self._synth_pos
-                if abs(err) > 0.95:
-                    self._synth_pos = now_pos
-                elif err > 0.0:
-                    pull = 0.22 if tgt_rate < 0.55 else 0.95
-                    self._synth_pos += err * (1.0 - math.exp(-dt_s * pull))
-                self._synth_pos = min(self._synth_pos, now_pos)
-            elif now_pos < self._synth_pos - 0.20:
-                self._synth_pos = now_pos
-            now_pos_render = max(0.0, self._synth_pos)
-        else:
-            if line_changed:
-                self._prev_lyric_idx = idx
-            self._synth_lag = 0.0
-            self._synth_pos = now_pos
-            self._synth_rate = 1.0
-            self._last_synth_pos = now_pos
-            now_pos_render = now_pos
-
-        def next_nonempty(start_i: int):
-            out, ts = [], []
-            for j in range(start_i, len(lines)):
-                if lines[j].text:
-                    out.append(lines[j].text)
-                    ts.append(lines[j].start)
-                    if len(out) == 3:
-                        break
-            while len(out) < 3:
-                out.append("")
-                ts.append(None)
-            return out, ts
-
-        def prev_nonempty(end_i: int):
-            out, ts = [], []
-            for j in range(end_i, -1, -1):
-                if lines[j].text:
-                    out.append(lines[j].text)
-                    ts.append(lines[j].start)
-                    if len(out) == 2:
-                        break
-            while len(out) < 2:
-                out.append("")
-                ts.append(None)
-            return [out[1], out[0]], [ts[1], ts[0]]
-
-        upcoming, upcoming_ts = next_nonempty(max(0, idx + 1))
-
-        if idx < 0:
-            self._cur_line_times = [None, None] + upcoming_ts
-            first_t = self.lyrics_times[0]
-            progress = max(0.0, min(1.0, now_pos / max(0.5, first_t)))
-            self._cur_lyric_key = ("intro", 0)
-            return bool(upcoming[0]), now_pos, "", [], progress, ["", ""], upcoming, "", [], 0.0
-
-        ln = lines[idx]
-        start_t = ln.start
-        end_t = lines[idx + 1].start if (idx + 1 < len(lines)) else (ln.end or (start_t + 4.5))
-        prevs, prevs_ts = prev_nonempty(idx - 1)
-        self._cur_line_times = prevs_ts + upcoming_ts
-
-        if not ln.text:
-            if idx > 0 and (end_t - start_t) < 3.5 and prevs[1]:
-                held_idx = next((j for j in range(idx - 1, -1, -1) if lines[j].text), idx - 1)
-                held_prevs, held_prevs_ts = prev_nonempty(held_idx - 1)
-                self._cur_line_times = held_prevs_ts + upcoming_ts
-                return True, now_pos, prevs[1], lines[held_idx].words, 1.0, held_prevs, upcoming, "", [], 0.0
-            if not upcoming[0]:
-                self._cur_lyric_key = None
-                return False, now_pos, "", [], 0.0, ["", ""], upcoming, "", [], 0.0
-            progress = max(0.0, min(0.99, (now_pos - start_t) / max(0.5, end_t - start_t)))
-            self._cur_lyric_key = ("inst", idx)
-            return True, now_pos, "", [], progress, prevs, upcoming, "", [], 0.0
-
-        if idx == len(lines) - 1 and now_pos > end_t + 1.2:
-            self._cur_lyric_key = None
-            return False, now_pos, "", [], 0.0, ["", ""], upcoming, "", [], 0.0
-
-        if not self.lyrics_result.is_synced:
-            self._cur_lyric_key = (idx, start_t, ln.text)
-            return True, now_pos, ln.text, [], 1.0, prevs, upcoming, ln.bg_text, [], 0.0
-
-        gap = end_t - start_t
-        if idx + 1 < len(lines) and gap > 7.0:
-            last_w_end = ln.words[-1].end if ln.words else (ln.end or start_t + 4.0)
-            inst_start = min(end_t, last_w_end + 0.6)
-            if end_t - inst_start >= 3.5 and now_pos >= inst_start:
-                if not upcoming[0]:
-                    self._cur_lyric_key = None
-                    return False, now_pos, "", [], 0.0, ["", ""], upcoming, "", [], 0.0
-                progress = max(0.0, min(0.99, (now_pos - inst_start) / (end_t - inst_start)))
-                self._cur_lyric_key = ("inst", idx)
-                return True, now_pos, "", [], progress, [prevs[1], ln.text], upcoming, "", [], 0.0
-
-        word_pos = now_pos if ln.has_real_words else now_pos_render
-        if ln.words:
-            done_chars = 0.0
-            total_chars = max(1, len(ln.text))
-            for sp in ln.words:
-                if word_pos >= sp.end:
-                    done_chars += max(1, sp.char_end - sp.char_start)
-                elif word_pos > sp.start:
-                    done_chars += max(1, sp.char_end - sp.char_start) * sp.progress_at(word_pos)
-                    break
-                else:
-                    break
-            progress = max(0.0, min(1.0, done_chars / total_chars))
-        else:
-            progress = max(0.0, min(1.0, (word_pos - start_t) / max(0.3, end_t - start_t)))
-
-        bg_progress = 0.0
-        if ln.bg_text:
-            if ln.bg_words:
-                bg_st = ln.bg_words[0].start
-                bg_en = ln.bg_words[-1].end
-                bg_progress = max(0.0, min(1.0, (word_pos - bg_st) / max(0.2, bg_en - bg_st)))
-            else:
-                bg_progress = max(0.0, min(1.0, (progress - 0.65) / 0.35))
-
-        self._cur_lyric_key = (idx, start_t, ln.text)
-        snap = (True, word_pos, ln.text, ln.words, progress, prevs, upcoming, ln.bg_text, ln.bg_words, bg_progress)
-        self._last_lyric_snap = snap
-        return snap
 
     def _next_tick_ms(self) -> int:
         lb = self.lyrics_bar
@@ -992,10 +769,27 @@ class CavaOverlay(Gtk.Window):
                 self.last_pos_poll = now
                 self.spotify.poll_position()
 
-        show_bar, now_pos, line, words, progress, prevs, next_lines, cur_bg, bg_words, bg_progress = self._current_lyric_info(now)
+        frame, self._paused_at = self.sync.resolve_frame(
+            now=now,
+            player_pos=self.spotify.current_position(now),
+            playing=self.spotify.playing,
+            lyrics_result=self.lyrics_result,
+            lyrics_times=self.lyrics_times,
+            audio_values=self.audio.values,
+            track_label=self.current_track_label,
+            track_id=self.current_track_id,
+            track_offset_ms=self.track_sync_offset_ms,
+            bar_expanded=self.lyrics_bar.expanded,
+            bar_settings_mode=self.lyrics_bar.settings_mode,
+            bar_pointer_over=self.lyrics_bar._pointer_over,
+            bar_interact_t=self.lyrics_bar._last_interact_t,
+            paused_at=self._paused_at,
+            lyrics_loading=self._lyrics_loading,
+        )
+        show_bar = frame.visible
         if not APP_SETTINGS.get("show_lyrics_pill", True):
             show_bar = False
-        if show_bar and not line and not self.lyrics_bar.expanded and not APP_SETTINGS.get("show_embers", True):
+        if show_bar and not frame.line_text and not self.lyrics_bar.expanded and not APP_SETTINGS.get("show_embers", True):
             show_bar = False
         if self.lyrics_bar.settings_mode:
             show_bar = True
@@ -1003,17 +797,16 @@ class CavaOverlay(Gtk.Window):
         energy = sum(self.smooth[:16]) / 16.0 if self.smooth else 0.0
         mini = [sum(self.smooth[i * 10 : (i + 1) * 10]) / 10.0 for i in range(5)] if self.smooth else [0.0] * 5
         src_label = _format_source_label(self.lyrics_result.source)
-        ms_u = tr("ms_unit")
-        if self.track_sync_offset_ms:
-            src_label = f"{src_label} · {self.track_sync_offset_ms:+d}{ms_u}" if src_label else f"{self.track_sync_offset_ms:+d}{ms_u}"
-        elif abs(self.auto_sync_offset) >= 0.04:
-            auto_ms = int(round(self.auto_sync_offset * 1000.0))
-            auto_lbl = tr("src_auto")
-            src_label = f"{src_label} · {auto_lbl} {auto_ms:+d}{ms_u}" if src_label else f"{auto_lbl} {auto_ms:+d}{ms_u}"
 
         if self._layout_editor is not None:
             if self.spotify.playing and self.audio.read_latest():
-                self._update_auto_sync(self.spotify.current_position(now))
+                self.sync.update_auto_sync(
+                    self.spotify.current_position(now),
+                    self.audio.values,
+                    self.lyrics_result,
+                    self.lyrics_times,
+                    track_offset_ms=self.track_sync_offset_ms,
+                )
             self._step_eq_smooth(self.spotify.playing)
             ed = self._layout_editor
             animating = ed.step_animation(now)
@@ -1027,34 +820,42 @@ class CavaOverlay(Gtk.Window):
         self.lyrics_bar.set_state(
             visible=show_bar,
             is_playing=self.spotify.playing,
-            now_pos=now_pos,
-            line_text=line,
-            line_words=words,
-            progress=progress,
+            now_pos=frame.now_pos,
+            line_text=frame.line_text,
+            line_words=frame.line_words,
+            progress=frame.progress,
             energy=energy,
             accent1=self.cur_stops[0],
             accent2=self.cur_stops[2],
-            context_prev=prevs[1],
-            context_prevs=prevs,
-            next_lines=next_lines,
+            context_prev=frame.prevs[1],
+            context_prevs=frame.prevs,
+            next_lines=frame.upcoming,
             track_label=self.current_track_label,
             mini_levels=mini,
             stops=self.cur_stops,
-            cur_bg=cur_bg,
-            cur_bg_words=bg_words,
-            line_id=self._cur_lyric_key,
-            bg_progress=bg_progress,
-            line_times=self._cur_line_times,
+            cur_bg=frame.bg_text,
+            cur_bg_words=frame.bg_words,
+            line_id=frame.lyric_key,
+            bg_progress=frame.bg_progress,
+            line_times=frame.line_times,
             source_label=src_label,
             is_word_line=self.lyrics_result.is_word_synced,
             lyrics_loading=self._lyrics_loading,
             lyrics_missing=(not self._lyrics_loading and not self.lyrics_result.lines and bool(self.current_track_label)),
-            track_duration=getattr(self, "current_track_duration", 0.0),
+            track_duration=self.current_track_duration,
+            track_sync_ms=self.track_sync_offset_ms,
+            auto_sync_ms=int(round(self.sync.auto_sync_offset * 1000.0)),
         )
         self.lyrics_bar.step_animation()
 
         if self.spotify.playing and self.audio.read_latest():
-            self._update_auto_sync(self.spotify.current_position(now))
+            self.sync.update_auto_sync(
+                self.spotify.current_position(now),
+                self.audio.values,
+                self.lyrics_result,
+                self.lyrics_times,
+                track_offset_ms=self.track_sync_offset_ms,
+            )
 
         full_redraw = self._need_full_redraw
         self._need_full_redraw = False
@@ -1066,8 +867,6 @@ class CavaOverlay(Gtk.Window):
             if elapsed_ms >= trans_ms and self.plasma_ready:
                 self.trans_active = False
                 if self.get_visible():
-                    # Clear to transparent instead of hide() so KWin never plays
-                    # a window-close scale/fade ghost over the real wallpaper.
                     self.queue_draw()
             else:
                 full_redraw = True
@@ -1207,21 +1006,11 @@ class CavaOverlay(Gtk.Window):
         edge = str(APP_SETTINGS.get("eq_edge", "bottom"))
         if edge not in ("bottom", "top", "left", "right"):
             edge = "bottom"
-        eq_h = max(60, min(520, int(APP_SETTINGS.get("eq_height", EQ_HEIGHT))))
-        w_pct = max(0.20, min(1.0, float(APP_SETTINGS.get("eq_width_pct", 1.0))))
-        pos_f = max(0.0, min(1.0, float(APP_SETTINGS.get("eq_x", 0.5))))
-        if edge in ("left", "right"):
-            rw = eq_h
-            rh = max(160, int(round(height * w_pct)))
-            edge_m = max(0, min(max(0, width - rw), int(APP_SETTINGS.get("eq_margin", 0))))
-            rx = edge_m if edge == "left" else (width - rw - edge_m)
-            ry = int(round(max(0.0, min(height - rh, pos_f * height - rh * 0.5))))
-        else:
-            rw = max(160, int(round(width * w_pct)))
-            rh = eq_h
-            edge_m = max(0, min(max(0, height - rh), int(APP_SETTINGS.get("eq_margin", 0))))
-            rx = int(round(max(0.0, min(width - rw, pos_f * width - rw * 0.5))))
-            ry = edge_m if edge == "top" else (height - rh - edge_m)
+        eq_h = float(APP_SETTINGS.get("eq_height", EQ_HEIGHT))
+        w_pct = float(APP_SETTINGS.get("eq_width_pct", 1.0))
+        pos_f = float(APP_SETTINGS.get("eq_x", 0.5))
+        margin = float(APP_SETTINGS.get("eq_margin", 0))
+        rx, ry, rw, rh, *_ = compute_eq_geometry(width, height, edge, eq_h, w_pct, pos_f, margin)
         cr.save()
         cr.translate(rx, ry)
         draw_equalizer_bars(
@@ -1233,7 +1022,7 @@ class CavaOverlay(Gtk.Window):
             from_top=(edge == "top"),
             vis=self.eq_vis_main,
             edge=edge,
-            eq_height_override=float(eq_h),
+            eq_height_override=float(max(60, min(520, int(round(eq_h))))),
         )
         cr.restore()
 

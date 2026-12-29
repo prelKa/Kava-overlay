@@ -86,6 +86,8 @@ class MprisWatcher:
         self.pos_updated_at = time.monotonic()
         self.current_track_id = ""
         self._last_polled_raw: float | None = None
+        self._last_tick_at: float | None = None
+        self._coarse_ticks = 0
         self._pos_is_coarse = False
         self._subs: list[int] = []
 
@@ -232,6 +234,8 @@ class MprisWatcher:
         self.pos_sec = max(0.0, pos_us / 1_000_000.0)
         self.pos_updated_at = time.monotonic()
         self._last_polled_raw = self.pos_sec
+        self._last_tick_at = None
+        self._coarse_ticks = 0
         self._on_seek(self.pos_sec)
 
     def _handle_props_changed(self, _conn, sender, _path, _iface, _sig, params) -> None:
@@ -310,23 +314,33 @@ class MprisWatcher:
                     self._pos_is_coarse = True
                 if self._pos_is_coarse and self.playing:
                     changed = prev_raw is None or abs(polled - prev_raw) >= 0.01
+                    if changed and prev_raw is not None:
+                        step_s = polled - prev_raw
+                        dt_w = (now - self._last_tick_at) if self._last_tick_at is not None else 0.0
+                        self._last_tick_at = now
+                        if 0.8 <= step_s <= 1.25 and 0.65 <= dt_w <= 1.35:
+                            self._coarse_ticks += 1
+                        else:
+                            self._coarse_ticks = 0
                     self._last_polled_raw = polled
                     if abs(drift) > 1.8:
-                        # Real seek or track change
                         self.pos_sec = polled
                         self.pos_updated_at = now
                     elif changed:
-                        # When integer second flips upward, gently pull toward it (never rubberband back)
-                        if abs(drift) <= 1.25:
-                            self.pos_sec = predicted + drift * 0.25
+                        # After 2+ regular 1s ticks, snap phase tighter at exact second rollover
+                        pull = 0.70 if self._coarse_ticks >= 2 else 0.35
+                        if abs(drift) <= 1.35:
+                            self.pos_sec = predicted + drift * pull
                             self.pos_updated_at = now
                     return
                 self._last_polled_raw = polled
 
-            if abs(drift) > 0.08 or not self.playing:
+            if abs(drift) > 0.06 or not self.playing:
                 self.pos_sec = polled
+            elif abs(drift) > 0.015:
+                self.pos_sec = predicted + drift * 0.45
             else:
-                self.pos_sec = predicted + drift * 0.28
+                self.pos_sec = predicted + drift * 0.25
             self.pos_updated_at = now
         except Exception:
             pass
@@ -339,6 +353,8 @@ class MprisWatcher:
             self.active_bus = ""
             self.playing = False
             self._last_polled_raw = None
+            self._last_tick_at = None
+            self._coarse_ticks = 0
             self._pos_is_coarse = False
             self._on_vanished()
             return
@@ -346,6 +362,8 @@ class MprisWatcher:
         self.active_bus = chosen
         if switched:
             self._last_polled_raw = None
+            self._last_tick_at = None
+            self._coarse_ticks = 0
             self._pos_is_coarse = False
             log.info("Active MPRIS player: %s", self.active_bus)
         try:

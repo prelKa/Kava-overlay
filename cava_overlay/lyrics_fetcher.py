@@ -45,7 +45,7 @@ _INST_TAG_RE = re.compile(
     r"|^\s*(?:instrumental|karaoke|off\s+vocal|inst\.?)\s*$)",
     re.I,
 )
-_FETCH_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix="lyrics")
+_FETCH_POOL = ThreadPoolExecutor(max_workers=10, thread_name_prefix="lyrics")
 
 
 def is_instrumental_title(title: str) -> bool:
@@ -312,8 +312,8 @@ def _meta_title_matches(req_title: str, got_title: str) -> bool:
         return True
     req_clean = re.sub(r"\s+-\s+.*$", "", CLEAN_TITLE_RE.sub("", req_title)).strip().lower()
     got_clean = re.sub(r"\s+-\s+.*$", "", CLEAN_TITLE_RE.sub("", got_title)).strip().lower()
-    req_tokens = re.findall(r"[a-zа-яё0-9]+", req_clean)
-    got_tokens = re.findall(r"[a-zа-яё0-9]+", got_clean)
+    req_tokens = re.findall(r"[^\W_]+", req_clean)
+    got_tokens = re.findall(r"[^\W_]+", got_clean)
     if not req_tokens or not got_tokens:
         return True
     if req_tokens == got_tokens:
@@ -359,8 +359,8 @@ def fetch_lyricsplus(artist: str, title: str, album: str, duration_s: float) -> 
     meta_artist = (meta.get("artist") or "").strip().lower()
     req_artist = (artist or "").strip().lower()
     if req_artist and meta_artist:
-        a_req = re.sub(r"[^a-zа-яё0-9]+", "", req_artist)
-        a_got = re.sub(r"[^a-zа-яё0-9]+", "", meta_artist)
+        a_req = re.sub(r"[\W_]+", "", req_artist)
+        a_got = re.sub(r"[\W_]+", "", meta_artist)
         if a_req and a_got and (a_req not in a_got and a_got not in a_req):
             return None
 
@@ -648,6 +648,7 @@ def fetch_synced_lyrics(
             line_ready_at = time.monotonic()
 
     for fut in pending:
+        fut.cancel()
         log.info("Lyrics source %s skipped/timed out for %s — %s", fut_to_name[fut], artist, title)
 
     if not use_word_sources and lrc_res and lrc_res.is_word_synced:
