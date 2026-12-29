@@ -168,7 +168,10 @@ class KaraokeRenderer:
             cr.scale(scale, scale)
             cr.translate(-x_anchor, -cy)
         cr.set_source_rgba(color[0], color[1], color[2], alpha)
-        cr.move_to(tx, cy - lh * 0.5)
+        if abs(scale - 1.0) <= 0.002:
+            cr.move_to(round(tx), round(cy - lh * 0.5))
+        else:
+            cr.move_to(tx, cy - lh * 0.5)
         PangoCairo.show_layout(cr, layout)
         cr.restore()
 
@@ -469,7 +472,7 @@ class KaraokeRenderer:
             w_cx = wx + wg.ww * 0.5
 
             swell = (0.5 - 0.5 * math.cos(2.0 * math.pi * wp)) if is_active else 0.0
-            y_lift = (-0.75 * math.sin(math.pi * wp)) if (allow_lift and is_active) else 0.0
+            y_lift = 0.0
             sc = 1.0 + swell_k * swell
 
             bloom_a = 0.0

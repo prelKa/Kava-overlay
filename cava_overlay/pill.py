@@ -43,7 +43,11 @@ class LyricsBar(Gtk.Window):
         self.prev_lines = ["", ""]
         self.next_lines = ["", "", ""]
         self.track_label = ""
+        self._prev_track_label = ""
+        self._track_fade = 1.0
         self.source_label = ""
+        self._prev_source_label = ""
+        self.track_duration = 0.0
         self.line_anim = 1.0
         self._scroll_y = 0.0
         self._last_step_t = time.monotonic()
@@ -585,9 +589,11 @@ class LyricsBar(Gtk.Window):
         is_word_line: bool = False,
         lyrics_loading: bool = False,
         lyrics_missing: bool = False,
+        track_duration: float = 0.0,
     ) -> None:
         self.is_playing = is_playing
         self.now_pos = now_pos
+        self.track_duration = max(0.0, float(track_duration or 0.0))
         if lyrics_loading != self.lyrics_loading or lyrics_missing != self.lyrics_missing:
             self.lyrics_loading = lyrics_loading
             self.lyrics_missing = lyrics_missing
@@ -624,6 +630,10 @@ class LyricsBar(Gtk.Window):
         self.next_lines = next_lines or ["", "", ""]
         self._line_times = list(line_times) if line_times else [None, None, None, None, None]
         if track_label != self.track_label or source_label != self.source_label:
+            if self.track_label and track_label != self.track_label:
+                self._prev_track_label = self.track_label
+                self._prev_source_label = self.source_label
+                self._track_fade = 0.0
             self.track_label = track_label
             self.source_label = source_label
             self._dirty = True
@@ -789,6 +799,10 @@ class LyricsBar(Gtk.Window):
             self.line_anim = min(1.0, self.line_anim + dt / anim_dur)
             changed = True
 
+        if self._track_fade < 1.0:
+            self._track_fade = min(1.0, self._track_fade + dt / 0.22)
+            changed = True
+
         if self.bar_open > 0.004 and self.is_playing:
             if abs(self.now_pos - self._last_drawn_pos) > 0.004:
                 self._last_drawn_pos = self.now_pos
@@ -798,6 +812,8 @@ class LyricsBar(Gtk.Window):
                 changed = True
             elif self.is_instrumental and APP_SETTINGS.get("show_embers", True):
                 changed = True
+        elif self.bar_open > 0.004 and str(APP_SETTINGS.get("pill_style", "glass")) == "neon":
+            changed = True
         elif self.expanded and not self.settings_mode and (self.lyrics_loading or self.lyrics_missing) and not self.cur_line:
             changed = True
         elif prev_open > 0.0 and self.bar_open <= 0.004:
@@ -1052,7 +1068,7 @@ class LyricsBar(Gtk.Window):
 
         r_c, g_c, b_c = self.accent_rgb
         s0, s1, s2 = (self.stops + [self.accent_rgb] * 3)[:3]
-        t_now = time.monotonic() if self.is_playing else 0.0
+        t_now = time.monotonic()
         draw_rr = self.settings_panel.draw_rounded_rect
 
         cr.save()
@@ -1154,8 +1170,8 @@ class LyricsBar(Gtk.Window):
                 by = pill_y + pill_h * (fy + 0.12 * math.cos(t_now * (spd * 0.8) + idx_b * 1.7))
                 brad = max(pill_w, pill_h) * rad_k
                 grad = cairo.RadialGradient(bx, by, 4.0, bx, by, brad)
-                grad.add_color_stop_rgba(0.0, col[0], col[1], col[2], min(0.88, blob_a))
-                grad.add_color_stop_rgba(0.6, col[0], col[1], col[2], min(0.55, blob_a * 0.38))
+                grad.add_color_stop_rgba(0.0, col[0], col[1], col[2], min(0.62, blob_a))
+                grad.add_color_stop_rgba(0.6, col[0], col[1], col[2], min(0.36, blob_a * 0.35))
                 grad.add_color_stop_rgba(1.0, col[0], col[1], col[2], 0.0)
                 cr.set_source(grad)
                 cr.paint()
@@ -1199,10 +1215,28 @@ class LyricsBar(Gtk.Window):
         elif p_style == "glass":
             cr.save()
             cr.clip_preserve()
+            amb_rad = max(pill_w, pill_h) * 0.68
+            amb_l = cairo.RadialGradient(pill_x + pill_w * 0.22, pill_y + pill_h * 0.25, 4.0, pill_x + pill_w * 0.22, pill_y + pill_h * 0.25, amb_rad)
+            amb_l.add_color_stop_rgba(0.0, s0[0], s0[1], s0[2], 0.18 * alpha)
+            amb_l.add_color_stop_rgba(1.0, s0[0], s0[1], s0[2], 0.0)
+            cr.set_source(amb_l)
+            cr.paint()
+            amb_r = cairo.RadialGradient(pill_x + pill_w * 0.80, pill_y + pill_h * 0.78, 4.0, pill_x + pill_w * 0.80, pill_y + pill_h * 0.78, amb_rad * 0.95)
+            amb_r.add_color_stop_rgba(0.0, s2[0], s2[1], s2[2], 0.15 * alpha)
+            amb_r.add_color_stop_rgba(1.0, s2[0], s2[1], s2[2], 0.0)
+            cr.set_source(amb_r)
+            cr.paint()
             sheen = cairo.LinearGradient(pill_x, pill_y, pill_x, pill_y + pill_h * 0.55)
             sheen.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.14 * alpha)
             sheen.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0)
             cr.set_source(sheen)
+            cr.paint()
+            cr.restore()
+
+        if self.settings_anim > 0.02:
+            cr.save()
+            cr.clip_preserve()
+            cr.set_source_rgba(0.04, 0.05, 0.08, 0.72 * self.settings_anim * alpha)
             cr.paint()
             cr.restore()
 
@@ -1223,20 +1257,33 @@ class LyricsBar(Gtk.Window):
             cr.set_line_width(b_lw)
             cr.stroke()
         elif p_style == "neon":
+            ang = t_now * 1.15
+            dx = math.cos(ang) * pill_w * 0.55
+            dy = math.sin(ang) * pill_h * 0.65
+            ncx = pill_x + pill_w * 0.5
+            ncy = pill_y + pill_h * 0.5
+            gx0, gy0 = ncx - dx, ncy - dy
+            gx1, gy1 = ncx + dx, ncy + dy
+            c0 = (min(1.0, s0[0] + 0.24), min(1.0, s0[1] + 0.24), min(1.0, s0[2] + 0.24))
+            c1 = (min(1.0, s1[0] + 0.22), min(1.0, s1[1] + 0.22), min(1.0, s1[2] + 0.22))
+            c2 = (min(1.0, s2[0] + 0.24), min(1.0, s2[1] + 0.24), min(1.0, s2[2] + 0.24))
+            shimmer = 0.5 + 0.5 * math.sin(t_now * 2.1)
             cr.save()
             cr.clip_preserve()
-            edge_in = cairo.LinearGradient(pill_x, pill_y, pill_x + pill_w, pill_y + pill_h)
-            edge_in.add_color_stop_rgba(0.0, min(1.0, s0[0] + 0.20), min(1.0, s0[1] + 0.20), min(1.0, s0[2] + 0.20), 0.34 * alpha)
-            edge_in.add_color_stop_rgba(0.5, min(1.0, s1[0] + 0.18), min(1.0, s1[1] + 0.18), min(1.0, s1[2] + 0.18), 0.40 * alpha)
-            edge_in.add_color_stop_rgba(1.0, min(1.0, s2[0] + 0.20), min(1.0, s2[1] + 0.20), min(1.0, s2[2] + 0.20), 0.34 * alpha)
+            edge_in = cairo.LinearGradient(gx0, gy0, gx1, gy1)
+            edge_in.add_color_stop_rgba(0.0, c0[0], c0[1], c0[2], (0.30 + 0.14 * shimmer) * alpha)
+            edge_in.add_color_stop_rgba(0.35, c1[0], c1[1], c1[2], 0.44 * alpha)
+            edge_in.add_color_stop_rgba(0.7, c2[0], c2[1], c2[2], 0.42 * alpha)
+            edge_in.add_color_stop_rgba(1.0, c0[0], c0[1], c0[2], (0.30 + 0.14 * (1.0 - shimmer)) * alpha)
             cr.set_source(edge_in)
-            cr.set_line_width(7.0)
+            cr.set_line_width(7.5)
             cr.stroke_preserve()
             cr.restore()
-            edge = cairo.LinearGradient(pill_x, pill_y, pill_x + pill_w, pill_y + pill_h)
-            edge.add_color_stop_rgba(0.0, min(1.0, s0[0] + 0.25), min(1.0, s0[1] + 0.25), min(1.0, s0[2] + 0.25), 0.96 * alpha)
-            edge.add_color_stop_rgba(0.5, min(1.0, s1[0] + 0.20), min(1.0, s1[1] + 0.20), min(1.0, s1[2] + 0.20), 0.98 * alpha)
-            edge.add_color_stop_rgba(1.0, min(1.0, s2[0] + 0.25), min(1.0, s2[1] + 0.25), min(1.0, s2[2] + 0.25), 0.94 * alpha)
+            edge = cairo.LinearGradient(gx0, gy0, gx1, gy1)
+            edge.add_color_stop_rgba(0.0, c0[0], c0[1], c0[2], 0.96 * alpha)
+            edge.add_color_stop_rgba(0.35, c1[0], c1[1], c1[2], 0.99 * alpha)
+            edge.add_color_stop_rgba(0.7, c2[0], c2[1], c2[2], 0.98 * alpha)
+            edge.add_color_stop_rgba(1.0, c0[0], c0[1], c0[2], 0.95 * alpha)
             cr.set_source(edge)
             cr.set_line_width(1.9 + 0.8 * press_p)
             cr.stroke()
@@ -1329,9 +1376,15 @@ class LyricsBar(Gtk.Window):
             header = self.track_label
             if header and self.source_label:
                 header = f"{header}  ·  {self.source_label}"
+            tl_col = fg_rgb if use_dark_ink else (r_c * 0.5 + 0.48, g_c * 0.5 + 0.48, b_c * 0.5 + 0.48)
+            tl_base_a = (0.68 if use_dark_ink else 0.80) * exp_a * alpha
+            if self._track_fade < 0.999 and self._prev_track_label:
+                prev_h = self._prev_track_label
+                if self._prev_source_label:
+                    prev_h = f"{prev_h}  ·  {self._prev_source_label}"
+                self.renderer.draw_sub_text(cr, prev_h, cx, pill_y + 18.0 - 3.0 * self._track_fade, exp_tw, tl_base_a * (1.0 - self._track_fade), self.meta_font_desc, tl_col)
             if header:
-                tl_col = fg_rgb if use_dark_ink else (r_c * 0.5 + 0.48, g_c * 0.5 + 0.48, b_c * 0.5 + 0.48)
-                self.renderer.draw_sub_text(cr, header, cx, pill_y + 18.0, exp_tw, (0.68 if use_dark_ink else 0.80) * exp_a * alpha, self.meta_font_desc, tl_col)
+                self.renderer.draw_sub_text(cr, header, cx, pill_y + 18.0 + 3.0 * (1.0 - self._track_fade), exp_tw, tl_base_a * self._track_fade, self.meta_font_desc, tl_col)
             gx, gy = pill_x + pill_w - 34.0, pill_y + 8.0
             self._gear_rect = (gx - 4.0, gy - 4.0, 28.0, 28.0)
             self.renderer.draw_sub_text(cr, "⚙", gx + 10.0, gy + 10.0, 22.0, 0.72 * exp_a * alpha, self.meta_font_desc, fg_rgb)
@@ -1349,13 +1402,18 @@ class LyricsBar(Gtk.Window):
             for slot_i, ltxt, ly, la, lsc in ctx_slots:
                 if not ltxt:
                     continue
+                top_d = max(0.0, min(1.0, (ly - (pill_y + 30.0)) / 24.0))
+                bot_d = max(0.0, min(1.0, ((pill_y + pill_h - 42.0) - ly) / 24.0))
+                edge_fade = min(top_d, bot_d)
+                if edge_fade <= 0.01:
+                    continue
                 lt = self._line_times[slot_i] if slot_i < len(self._line_times) else None
                 is_hov = can_pick and (self._hover_lyric_idx == slot_i) and (lt is not None)
                 if is_hov:
-                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.09 * exp_a * alpha)
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.09 * exp_a * alpha * edge_fade)
                     draw_rr(cr, pill_x + 18.0, ly - 13.0, pill_w - 36.0, 26.0, 8.0)
                     cr.fill()
-                self.renderer.draw_sub_text(cr, ltxt, cx, ly, exp_tw, min(0.98, la + (0.28 if is_hov else 0.0)) * exp_a * alpha, self.exp_font_desc, fg_rgb, scale=lsc)
+                self.renderer.draw_sub_text(cr, ltxt, cx, ly, exp_tw, min(0.98, la * edge_fade + (0.28 if is_hov else 0.0)) * exp_a * alpha, self.exp_font_desc, fg_rgb, scale=lsc)
                 if can_pick and lt is not None:
                     self._lyric_hitboxes.append((slot_i, (pill_x + 18.0, ly - 13.0, pill_w - 36.0, 26.0), lt))
         else:
@@ -1411,7 +1469,22 @@ class LyricsBar(Gtk.Window):
 
         self._ctrl_hitboxes = []
         if exp > 0.04 and (1.0 - self.settings_anim) > 0.04:
-            self._draw_media_controls(cr, cx, pill_y, pill_h, exp * (1.0 - self.settings_anim), alpha)
+            exp_ctrl_a = exp * (1.0 - self.settings_anim)
+            self._draw_media_controls(cr, cx, pill_y, pill_h, exp_ctrl_a, alpha)
+            if self.track_duration > 1.0:
+                prog_t = max(0.0, min(1.0, self.now_pos / self.track_duration))
+                cr.save()
+                draw_rr(cr, pill_x, pill_y, pill_w, pill_h, rad)
+                cr.clip()
+                bar_y = pill_y + pill_h - 1.5
+                cr.set_source_rgba(fg_rgb[0], fg_rgb[1], fg_rgb[2], 0.10 * exp_ctrl_a * alpha)
+                cr.rectangle(pill_x, bar_y, pill_w, 1.5)
+                cr.fill()
+                if prog_t > 0.001:
+                    cr.set_source_rgba(min(1.0, r_c + 0.15), min(1.0, g_c + 0.15), min(1.0, b_c + 0.15), 0.78 * exp_ctrl_a * alpha)
+                    cr.rectangle(pill_x, bar_y, pill_w * prog_t, 1.5)
+                    cr.fill()
+                cr.restore()
 
         cr.restore()
         return False

@@ -398,6 +398,7 @@ class CavaOverlay(Gtk.Window):
             return
         self.current_track_key = track_key
         self.current_track_id = sync_id
+        self.current_track_duration = float(length_s)
         self.track_sync_offset_ms = get_track_sync_offset_ms(sync_id)
         self.spotify.current_track_id = track_id
         self.current_persona_mode = detect_persona_mode(artist, title, album)
@@ -1048,6 +1049,7 @@ class CavaOverlay(Gtk.Window):
             is_word_line=self.lyrics_result.is_word_synced,
             lyrics_loading=self._lyrics_loading,
             lyrics_missing=(not self._lyrics_loading and not self.lyrics_result.lines and bool(self.current_track_label)),
+            track_duration=getattr(self, "current_track_duration", 0.0),
         )
         self.lyrics_bar.step_animation()
 

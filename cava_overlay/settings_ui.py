@@ -151,15 +151,18 @@ class SettingsPanel:
             tx = bx0 + ti * (tw_chip + 8.0)
             on_a = b._anim_val(f"tg_{key}", 1.0 if APP_SETTINGS.get(key, DEFAULT_SETTINGS[key]) else 0.0)
             hov_a = b._anim_val(f"hov_{key}", 1.0 if b._hover_key == key else 0.0)
+            cr.set_source_rgba(0.03, 0.04, 0.07, 0.36 * (1.0 - 0.5 * on_a) * tab_alpha)
+            self.draw_rounded_rect(cr, tx, t_y, tw_chip, 26.0, 9.0)
+            cr.fill()
             cr.set_source_rgba(
                 1.0 + (r_c - 1.0) * on_a,
                 1.0 + (g_c - 1.0) * on_a,
                 1.0 + (b_c - 1.0) * on_a,
-                ((0.06 + 0.06 * hov_a) + (0.14 + 0.04 * hov_a) * on_a) * tab_alpha,
+                ((0.06 + 0.06 * hov_a) + (0.16 + 0.04 * hov_a) * on_a) * tab_alpha,
             )
             self.draw_rounded_rect(cr, tx, t_y, tw_chip, 26.0, 9.0)
             cr.fill()
-            cr.set_source_rgba(1.0, 1.0, 1.0, (0.10 + 0.08 * hov_a + 0.22 * on_a) * tab_alpha)
+            cr.set_source_rgba(1.0, 1.0, 1.0, (0.14 + 0.10 * hov_a + 0.22 * on_a) * tab_alpha)
             cr.set_line_width(1.0)
             self.draw_rounded_rect(cr, tx, t_y, tw_chip, 26.0, 9.0)
             cr.stroke()
@@ -335,10 +338,13 @@ class SettingsPanel:
             aw = (inner_w - gap * 2.0) / 3.0
             for ai, (pl, lbl) in enumerate((("themes", tr("themes")), ("font", tr("tab_font")), ("sync", tr("tab_sync")))):
                 ax = bx0 + ai * (aw + gap)
+                cr.set_source_rgba(0.03, 0.04, 0.07, 0.36 * tab_alpha)
+                self.draw_rounded_rect(cr, ax, ty_cur, aw, 26.0, 9.0)
+                cr.fill()
                 cr.set_source_rgba(1.0, 1.0, 1.0, 0.08 * tab_alpha)
                 self.draw_rounded_rect(cr, ax, ty_cur, aw, 26.0, 9.0)
                 cr.fill()
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.16 * tab_alpha)
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.18 * tab_alpha)
                 cr.set_line_width(1.0)
                 self.draw_rounded_rect(cr, ax, ty_cur, aw, 26.0, 9.0)
                 cr.stroke()
@@ -468,10 +474,19 @@ class SettingsPanel:
             elif is_layout:
                 col_bg = (r_c, g_c, b_c, (0.14 + 0.10 * hov_a) * sa * alpha)
             else:
-                col_bg = (1.0, 1.0, 1.0, (0.07 + 0.07 * hov_a) * sa * alpha)
+                col_bg = (1.0, 1.0, 1.0, (0.09 + 0.07 * hov_a) * sa * alpha)
+            if not is_done:
+                cr.set_source_rgba(0.03, 0.04, 0.07, 0.36 * sa * alpha)
+                self.draw_rounded_rect(cr, ax, a_y, aw, 27.0, 9.0)
+                cr.fill()
             cr.set_source_rgba(*col_bg)
             self.draw_rounded_rect(cr, ax, a_y, aw, 27.0, 9.0)
             cr.fill()
+            if not is_layout:
+                cr.set_source_rgba(1.0, 1.0, 1.0, (0.14 + 0.10 * hov_a) * sa * alpha)
+                cr.set_line_width(1.0)
+                self.draw_rounded_rect(cr, ax, a_y, aw, 27.0, 9.0)
+                cr.stroke()
             if is_layout:
                 cr.set_source_rgba(r_c, g_c, b_c, (0.35 + 0.25 * hov_a) * sa * alpha)
                 cr.set_line_width(1.0)
