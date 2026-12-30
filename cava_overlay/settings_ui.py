@@ -10,7 +10,7 @@ from gi.repository import Gdk, GdkPixbuf, GLib, Pango
 from .config import APP_SETTINGS, DEFAULT_SETTINGS, WALLPAPER_DIR, ease_in_out_cubic
 from .i18n import get_lang, tr
 from .ide_sync import detect_ide_env
-from .ui_cairo import rounded_rect
+from .ui_cairo import draw_liquid_segmented_control, rounded_rect
 
 
 class SettingsPanel:
@@ -26,77 +26,62 @@ class SettingsPanel:
     def draw_rounded_rect(cr, x: float, y: float, w: float, h: float, r: float) -> None:
         rounded_rect(cr, x, y, w, h, r)
 
-    def _draw_tabs(self, cr, x0: float, y: float, inner_w: float, sa: float, alpha: float) -> None:
+    def _draw_segmented_control(
+        self,
+        cr,
+        x0: float,
+        y: float,
+        inner_w: float,
+        items,
+        active_val,
+        hit_kind: str,
+        gap: float,
+        alpha: float,
+        is_interactive: bool,
+        height: float = 24.0,
+        radius: float = 10.0,
+    ) -> None:
         b = self.bar
-        r_c, g_c, b_c = b.accent_rgb
+        idx = next((i for i, it in enumerate(items) if it[0] == active_val), 0)
+        pos, vel, press_t = b.get_seg_anim(hit_kind, float(idx))
+        draw_liquid_segmented_control(
+            cr,
+            x0,
+            y,
+            inner_w,
+            items,
+            active_val,
+            pos,
+            vel,
+            press_t,
+            b.accent_rgb,
+            gap,
+            alpha,
+            lambda lx, ly, mw, ta, lbl, sc: b.renderer.draw_sub_text(
+                cr, lbl, lx, ly, mw, ta, b.meta_font_desc, (0.97, 0.98, 1.0), scale=sc
+            ),
+            hover_check=lambda k: b._hover_key == k,
+            hitbox_out=b._setting_hitboxes if is_interactive else None,
+            hit_kind=hit_kind,
+            height=height,
+            radius=radius,
+        )
+
+    def _draw_tabs(self, cr, x0: float, y: float, inner_w: float, sa: float, alpha: float) -> None:
         tab_defs = (
             ("layout", tr("btn_layout")),
             ("wp", tr("tab_wp")),
             ("ide", detect_ide_env()["label"]),
         )
-        gap = 6.0
-        tab_w = (inner_w - gap * (len(tab_defs) - 1)) / len(tab_defs)
-        ind_x = x0 + b._tab_anim * (tab_w + gap)
-        cr.set_source_rgba(r_c, g_c, b_c, 0.24 * sa * alpha)
-        self.draw_rounded_rect(cr, ind_x, y, tab_w, 24.0, 8.0)
-        cr.fill()
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.22 * sa * alpha)
-        cr.set_line_width(1.0)
-        self.draw_rounded_rect(cr, ind_x, y, tab_w, 24.0, 8.0)
-        cr.stroke()
-
-        for ti, (tkey, tlabel) in enumerate(tab_defs):
-            tx = x0 + ti * (tab_w + gap)
-            active_t = max(0.0, 1.0 - abs(b._tab_anim - ti))
-            if b._hover_key == tkey and active_t < 0.5:
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.07 * sa * alpha)
-                self.draw_rounded_rect(cr, tx, y, tab_w, 24.0, 8.0)
-                cr.fill()
-            b.renderer.draw_sub_text(
-                cr,
-                tlabel,
-                tx + tab_w * 0.5,
-                y + 12.0,
-                tab_w - 6.0,
-                (0.58 + 0.38 * active_t) * sa * alpha,
-                b.meta_font_desc,
-                (0.96, 0.97, 1.0),
-            )
-            b._setting_hitboxes.append(("tab", (tx, y, tab_w, 24.0), tkey))
+        self._draw_segmented_control(
+            cr, x0, y, inner_w, tab_defs, self.bar._settings_tab, "tab", 6.0, sa * alpha, sa > 0.5
+        )
 
     def _draw_selector(self, cr, bx0, ty_cur, inner_w, items, active_val, anim_key, hit_kind, gap, tab_alpha, is_interactive) -> None:
-        b = self.bar
-        r_c, g_c, b_c = b.accent_rgb
-        cw = (inner_w - gap * (len(items) - 1)) / len(items)
-        idx = next((i for i, it in enumerate(items) if it[0] == active_val), 0)
-        pos = b._anim_val(anim_key, float(idx))
-        ix = bx0 + pos * (cw + gap)
-        cr.set_source_rgba(r_c, g_c, b_c, 0.22 * tab_alpha)
-        self.draw_rounded_rect(cr, ix, ty_cur, cw, 24.0, 8.0)
-        cr.fill()
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.24 * tab_alpha)
-        cr.set_line_width(1.0)
-        self.draw_rounded_rect(cr, ix, ty_cur, cw, 24.0, 8.0)
-        cr.stroke()
-        for i, (key, label) in enumerate(items):
-            sx = bx0 + i * (cw + gap)
-            on = active_val == key
-            if not on:
-                cr.set_source_rgba(1.0, 1.0, 1.0, (0.11 if b._hover_key == key else 0.05) * tab_alpha)
-                self.draw_rounded_rect(cr, sx, ty_cur, cw, 24.0, 8.0)
-                cr.fill()
-            b.renderer.draw_sub_text(
-                cr,
-                label,
-                sx + cw * 0.5,
-                ty_cur + 12.0,
-                cw - 2.0,
-                (0.96 if on else 0.62) * tab_alpha,
-                b.meta_font_desc,
-                (0.96, 0.97, 1.0),
-            )
-            if is_interactive:
-                b._setting_hitboxes.append((hit_kind, (sx, ty_cur, cw, 24.0), key))
+        del anim_key
+        self._draw_segmented_control(
+            cr, bx0, ty_cur, inner_w, items, active_val, hit_kind, gap, tab_alpha, is_interactive
+        )
 
     def _draw_sliders(self, cr, bx0, ty_cur, inner_w, sliders, sa, tab_alpha, is_interactive) -> float:
         b = self.bar

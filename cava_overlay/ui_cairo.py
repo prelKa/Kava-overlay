@@ -730,3 +730,181 @@ def draw_ui_slider(
     cr.set_line_width(0.8)
     cr.stroke()
     return bar_x, bar_w
+
+
+def ensure_seg_state(
+    seg_state: dict[str, dict[str, float | None]],
+    key: str,
+    target_idx: float,
+) -> dict[str, float | None]:
+    st = seg_state.get(key)
+    if st is None:
+        st = {"pos": float(target_idx), "vel": 0.0, "press": 0.0, "target": float(target_idx), "drag_pos": None}
+        seg_state[key] = st
+    else:
+        st["target"] = float(target_idx)
+    return st
+
+
+def get_seg_anim(
+    seg_state: dict[str, dict[str, float | None]],
+    key: str,
+    target_idx: float,
+) -> tuple[float, float, float]:
+    st = ensure_seg_state(seg_state, key, target_idx)
+    return float(st["pos"] or 0.0), float(st["vel"] or 0.0), float(st["press"] or 0.0)
+
+
+def step_seg_springs(
+    seg_state: dict[str, dict[str, float | None]],
+    active_drag_kind: str | None,
+    dt: float,
+) -> bool:
+    changed = False
+    for seg_k, st in seg_state.items():
+        is_drag = (active_drag_kind == seg_k) and (st["drag_pos"] is not None)
+        tgt_p = float(st["drag_pos"] if is_drag else (st["target"] or 0.0))
+        cur_p = float(st["pos"] or 0.0)
+        vel_p = float(st["vel"] or 0.0)
+        stiff, damp = (440.0, 30.0) if is_drag else (280.0, 18.0)
+        if abs(tgt_p - cur_p) > 0.001 or abs(vel_p) > 0.005:
+            vel_p += (-stiff * (cur_p - tgt_p) - damp * vel_p) * dt
+            cur_p += vel_p * dt
+            st["pos"] = cur_p
+            st["vel"] = vel_p
+            changed = True
+        else:
+            st["pos"] = tgt_p
+            st["vel"] = 0.0
+        tgt_pr = 1.0 if active_drag_kind == seg_k else 0.0
+        cur_pr = float(st["press"] or 0.0)
+        if abs(tgt_pr - cur_pr) > 0.004:
+            st["press"] = cur_pr + (tgt_pr - cur_pr) * (0.30 if tgt_pr > cur_pr else 0.22)
+            changed = True
+        else:
+            st["press"] = tgt_pr
+    return changed
+
+
+def compute_seg_drag(
+    hitboxes: list,
+    seg_state: dict[str, dict[str, float | None]],
+    kind: str,
+    x: float,
+):
+    items = [(rect, payload) for k, rect, payload in hitboxes if k == kind]
+    if not items:
+        return None
+    if len(items) >= 2:
+        x0 = items[0][0][0] + items[0][0][2] * 0.5
+        x1 = items[-1][0][0] + items[-1][0][2] * 0.5
+        raw_f = ((x - x0) / max(1.0, x1 - x0)) * (len(items) - 1)
+        max_i = float(len(items) - 1)
+        if raw_f < 0.0:
+            drag_pos = -0.08 * math.tanh(-raw_f / 0.35)
+        elif raw_f > max_i:
+            drag_pos = max_i + 0.08 * math.tanh((raw_f - max_i) / 0.35)
+        else:
+            drag_pos = raw_f
+        st = ensure_seg_state(seg_state, kind, max(0.0, min(max_i, round(raw_f))))
+        st["drag_pos"] = drag_pos
+    for rect, payload in items:
+        rx, _ry, rw, _rh = rect
+        if rx <= x <= rx + rw:
+            return payload
+    if x < items[0][0][0]:
+        return items[0][1]
+    if x > items[-1][0][0] + items[-1][0][2]:
+        return items[-1][1]
+    return min(items, key=lambda it: abs((it[0][0] + it[0][2] * 0.5) - x))[1]
+
+
+def draw_liquid_segmented_control(
+    cr,
+    x0: float,
+    y: float,
+    inner_w: float,
+    items,
+    active_val,
+    pos: float,
+    vel: float,
+    press_t: float,
+    accent: tuple[float, float, float] | list[float],
+    gap: float,
+    alpha: float,
+    draw_label: Callable[[float, float, float, float, str, float], None],
+    hover_check: Callable[[str], bool] | None = None,
+    hitbox_out: list | None = None,
+    hit_kind: str = "",
+    height: float = 24.0,
+    radius: float = 10.0,
+) -> None:
+    """Draw an iOS Liquid Glass segmented control with track, stretch, lift, and labels."""
+    r_c, g_c, b_c = accent
+    n = max(1, len(items))
+    cw = (inner_w - gap * (n - 1)) / n
+
+    # Unified recessed capsule rail
+    cr.set_source_rgba(0.02, 0.03, 0.06, 0.34 * alpha)
+    rounded_rect(cr, x0 - 2.0, y - 2.0, inner_w + 4.0, height + 4.0, radius + 2.0)
+    cr.fill()
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.07 * alpha)
+    cr.set_line_width(1.0)
+    rounded_rect(cr, x0 - 2.0, y - 2.0, inner_w + 4.0, height + 4.0, radius + 2.0)
+    cr.stroke()
+
+    # Floating Liquid Glass capsule with hold inflation + velocity stretch
+    v_norm = max(-1.0, min(1.0, vel / 18.0))
+    stretch_w = abs(v_norm) * 9.0 + press_t * 5.0
+    lift_h = press_t * 3.4 - abs(v_norm) * 1.4
+    ind_x = x0 + pos * (cw + gap)
+    ix = ind_x - stretch_w * 0.5 - v_norm * 3.0
+    iw = max(14.0, cw + stretch_w)
+    lim_l = x0 - 1.5
+    lim_r = x0 + inner_w + 1.5
+    if ix < lim_l:
+        over = lim_l - ix
+        ix = lim_l
+        iw = max(14.0, iw - over * 0.65)
+    elif ix + iw > lim_r:
+        over = (ix + iw) - lim_r
+        iw = max(14.0, iw - over * 0.65)
+        ix = lim_r - iw
+    iy = y - lift_h * 0.5
+    ih = max(14.0, height + lift_h)
+    ir = min(ih * 0.5, radius + 2.5 * press_t)
+
+    if press_t > 0.02 or abs(vel) > 0.2:
+        sh_a = min(1.0, press_t + abs(v_norm) * 0.45)
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.22 * sh_a * alpha)
+        rounded_rect(cr, ix - 1.0, iy + 1.5, iw + 2.0, ih + 1.5, ir + 1.0)
+        cr.fill()
+
+    glass = cairo.LinearGradient(ix, iy, ix, iy + ih)
+    glass.add_color_stop_rgba(0.0, min(1.0, r_c * 0.55 + 0.45), min(1.0, g_c * 0.55 + 0.45), min(1.0, b_c * 0.55 + 0.45), (0.30 + 0.16 * press_t) * alpha)
+    glass.add_color_stop_rgba(0.5, r_c, g_c, b_c, (0.22 + 0.14 * press_t) * alpha)
+    glass.add_color_stop_rgba(1.0, r_c * 0.85, g_c * 0.85, b_c * 0.85, (0.18 + 0.10 * press_t) * alpha)
+    cr.set_source(glass)
+    rounded_rect(cr, ix, iy, iw, ih, ir)
+    cr.fill()
+
+    rim = cairo.LinearGradient(ix, iy, ix, iy + ih)
+    rim.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, (0.44 + 0.36 * press_t) * alpha)
+    rim.add_color_stop_rgba(0.6, 1.0, 1.0, 1.0, (0.14 + 0.14 * press_t) * alpha)
+    rim.add_color_stop_rgba(1.0, r_c * 0.5 + 0.5, g_c * 0.5 + 0.5, b_c * 0.5 + 0.5, (0.26 + 0.20 * press_t) * alpha)
+    cr.set_source(rim)
+    cr.set_line_width(1.05 + 0.45 * press_t)
+    rounded_rect(cr, ix, iy, iw, ih, ir)
+    cr.stroke()
+
+    for ti, (tkey, tlabel) in enumerate(items):
+        tx = x0 + ti * (cw + gap)
+        active_t = max(0.0, 1.0 - abs(pos - ti))
+        is_hov = hover_check(str(tkey)) if hover_check is not None else False
+        if is_hov and active_t < 0.5 and press_t < 0.1:
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.06 * alpha)
+            rounded_rect(cr, tx, y, cw, height, radius)
+            cr.fill()
+        draw_label(tx + cw * 0.5, y + height * 0.5, cw - 4.0, (0.56 + 0.42 * active_t) * alpha, tlabel, 1.0 + 0.03 * active_t * press_t)
+        if hitbox_out is not None:
+            hitbox_out.append((hit_kind, (tx, y - 2.0, cw, height + 4.0), tkey))

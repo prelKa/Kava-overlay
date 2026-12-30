@@ -12,6 +12,7 @@ from .i18n import tr
 from .themes import EQ_EDGE_KEYS, EQ_STYLE_KEYS, PILL_STYLE_KEYS, PILL_STYLE_PRESETS
 from .ui_cairo import (
     draw_glass_panel,
+    draw_liquid_segmented_control,
     draw_pango_text,
     draw_pill_surface,
     draw_ui_chip,
@@ -56,29 +57,41 @@ class EditorInspector:
             (ed._ui_hitboxes if store is None else store).append((kind, (x, y, w, h), payload))
 
     def _draw_selector(self, cr, x0: float, y: float, inner_w: float, items, active_val: str, anim_key: str, kind: str, accent, alpha: float) -> None:
+        del anim_key
         ed = self.ed
-        ar, ag, ab = accent
-        gap = 6.0
-        cw = (inner_w - gap * (len(items) - 1)) / len(items)
         idx = next((i for i, (k, _) in enumerate(items) if k == active_val), 0)
-        pos = ed._anim_val(anim_key, float(idx))
-        ix = x0 + pos * (cw + gap)
-        rounded_rect(cr, ix, y, cw, 26.0, 8.0)
-        cr.set_source_rgba(ar, ag, ab, 0.26 * alpha)
-        cr.fill_preserve()
-        cr.set_source_rgba(ar, ag, ab, 0.62 * alpha)
-        cr.set_line_width(1.0)
-        cr.stroke()
-        for i, (k, lbl) in enumerate(items):
-            sx = x0 + i * (cw + gap)
-            hov_a = ed._anim_val(f"hov_{kind}_{k}", 1.0 if ed._hover_ctrl == f"{kind}:{k}" else 0.0)
-            on = active_val == k
-            if not on:
-                rounded_rect(cr, sx, y, cw, 26.0, 8.0)
-                cr.set_source_rgba(1.0, 1.0, 1.0, (0.05 + 0.08 * hov_a) * alpha)
-                cr.fill()
-            self._draw_text(cr, lbl, sx + cw * 0.5, y + 13.0, (0.98 if on else (0.64 + 0.24 * hov_a)) * alpha, ed._font_sm, max_w=cw - 4.0)
-            ed._ui_hitboxes.append((kind, (sx, y, cw, 26.0), k))
+        pos, vel, press_t = ed.get_seg_anim(kind, float(idx))
+
+        def _draw_lbl(lx: float, ly: float, mw: float, ta: float, lbl: str, sc: float) -> None:
+            if abs(sc - 1.0) > 0.002:
+                cr.save()
+                cr.translate(lx, ly)
+                cr.scale(sc, sc)
+                cr.translate(-lx, -ly)
+            self._draw_text(cr, lbl, lx, ly, ta, ed._font_sm, max_w=mw)
+            if abs(sc - 1.0) > 0.002:
+                cr.restore()
+
+        draw_liquid_segmented_control(
+            cr,
+            x0,
+            y,
+            inner_w,
+            items,
+            active_val,
+            pos,
+            vel,
+            press_t,
+            accent,
+            6.0,
+            alpha,
+            _draw_lbl,
+            hover_check=lambda k: ed._hover_ctrl == f"{kind}:{k}",
+            hitbox_out=ed._ui_hitboxes,
+            hit_kind=kind,
+            height=26.0,
+            radius=10.0,
+        )
 
     def _draw_slider(self, cr, x0: float, y: float, inner_w: float, key: str, label: str, lo: float, hi: float, step: float, is_int: bool, fmt, accent, alpha: float) -> None:
         ed = self.ed
@@ -308,10 +321,18 @@ class EditorInspector:
     def _draw_pill_settings(self, cr, bx0: float, y: float, inner_w: float, gap: float, accent, set_a: float) -> None:
         ed = self.ed
         by = y
-        tw_tab = (inner_w - gap * 2.0) / 3.0
-        self._draw_chip(cr, bx0, by, tw_tab, 26.0, tr("tab_look"), ed._pill_tab == "look", "pill_tab", "look", accent, set_a)
-        self._draw_chip(cr, bx0 + tw_tab + gap, by, tw_tab, 26.0, tr("tab_font"), ed._pill_tab == "font", "pill_tab", "font", accent, set_a)
-        self._draw_chip(cr, bx0 + (tw_tab + gap) * 2.0, by, tw_tab, 26.0, tr("tab_sync"), ed._pill_tab == "sync", "pill_tab", "sync", accent, set_a)
+        self._draw_selector(
+            cr,
+            bx0,
+            by,
+            inner_w,
+            (("look", tr("tab_look")), ("font", tr("tab_font")), ("sync", tr("tab_sync"))),
+            ed._pill_tab,
+            "pill_tab_pos",
+            "pill_tab",
+            accent,
+            set_a,
+        )
         by += 34.0
         if ed._pill_tab == "sync":
             ms_u = tr("ms_unit")
@@ -340,6 +361,30 @@ class EditorInspector:
                 by += 27.0
             by += 8.0
             self._draw_chip(cr, bx0, by, inner_w, 28.0, tr("show_dots"), bool(APP_SETTINGS.get("show_embers", True)), "toggle", "show_embers", accent, set_a)
+            by += 36.0
+            self._draw_text(cr, tr("wait_style"), bx0, by + 8.0, 0.72 * set_a, ed._font_xs, align="left")
+            by += 18.0
+            ws_cur = str(APP_SETTINGS.get("pill_wait_style", "auto") or "auto")
+            if ws_cur == "pulse":
+                ws_cur = "dots"
+            if ws_cur not in ("auto", "dots", "wave", "bars", "orb"):
+                ws_cur = "auto"
+            self._draw_selector(
+                cr, bx0, by, inner_w,
+                (("auto", tr("wait_auto")), ("dots", tr("wait_dots")), ("wave", tr("wait_wave")), ("bars", tr("wait_bars")), ("orb", tr("wait_orb"))),
+                ws_cur, "pill_ws_pos", "pill_wait_style", accent, set_a,
+            )
+            by += 34.0
+            self._draw_text(cr, tr("wait_morph"), bx0, by + 8.0, 0.72 * set_a, ed._font_xs, align="left")
+            by += 18.0
+            wm_cur = str(APP_SETTINGS.get("pill_wait_morph", "auto") or "auto")
+            if wm_cur not in ("auto", "breath", "liquid", "beat", "steady"):
+                wm_cur = "auto"
+            self._draw_selector(
+                cr, bx0, by, inner_w,
+                (("auto", tr("wait_auto")), ("breath", tr("morph_breath")), ("liquid", tr("morph_liquid")), ("beat", tr("morph_beat")), ("steady", tr("morph_steady"))),
+                wm_cur, "pill_wm_pos", "pill_wait_morph", accent, set_a,
+            )
         else:
             self._draw_style_button(cr, bx0, by, inner_w, "pill", accent, set_a)
             by += 50.0
@@ -378,6 +423,17 @@ class EditorInspector:
             tw = (inner_w - gap) * 0.5
             self._draw_chip(cr, bx0, by, tw, 28.0, tr("mini_wave"), bool(APP_SETTINGS.get("show_mini_wave", True)), "toggle", "show_mini_wave", accent, set_a)
             self._draw_chip(cr, bx0 + tw + gap, by, tw, 28.0, tr("on_top"), bool(APP_SETTINGS.get("lyrics_on_top", False)), "toggle", "lyrics_on_top", accent, set_a)
+            by += 36.0
+            self._draw_text(cr, tr("romanize"), bx0, by + 8.0, 0.72 * set_a, ed._font_xs, align="left")
+            by += 18.0
+            rom_cur = str(APP_SETTINGS.get("pill_romanize", "off") or "off")
+            if rom_cur not in ("off", "sub", "replace"):
+                rom_cur = "off"
+            self._draw_selector(
+                cr, bx0, by, inner_w,
+                (("off", tr("rom_off")), ("sub", tr("rom_sub")), ("replace", tr("rom_replace"))),
+                rom_cur, "pill_rom_pos", "pill_romanize", accent, set_a,
+            )
 
     def _draw_eq_settings(self, cr, bx0: float, y: float, inner_w: float, accent, set_a: float) -> None:
         ed = self.ed

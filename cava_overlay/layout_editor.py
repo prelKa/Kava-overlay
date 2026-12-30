@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import time
 
 import cairo
@@ -12,6 +13,8 @@ from .config import APP_SETTINGS, DEFAULT_SETTINGS, EQ_HEIGHT, active_pill_geom,
 from .editor_panels import EditorInspector, eq_edge_label
 from .equalizer import compute_eq_geometry, draw_equalizer_bars
 from .i18n import tr
+from .lyrics_models import WordSpan
+from .romanize import romanize_text
 from .themes import (
     EQ_STYLE_KEYS,
     PILL_STYLE_KEYS,
@@ -29,9 +32,12 @@ from .themes import (
     snapshot_current_theme,
 )
 from .ui_cairo import (
+    compute_seg_drag,
     draw_glass_panel,
     draw_pango_text,
     draw_pill_surface,
+    get_seg_anim as _get_seg_anim,
+    step_seg_springs,
     pill_ink_colors,
     rounded_rect,
 )
@@ -42,7 +48,7 @@ _PILL_RESET_KEYS = (
     "pill_custom_hue", "pill_custom_luma", "pill_custom_text",
     "pill_custom_opacity", "pill_custom_radius", "pill_custom_scale", "pill_custom_width",
     "pill_border_width", "pill_border_alpha", "pill_border_mode", "pill_border_hue",
-    "font_family", "font_size",
+    "font_family", "font_size", "pill_romanize", "pill_wait_style", "pill_wait_morph",
 )
 _EQ_RESET_KEYS = (
     "eq_height", "eq_width_pct", "eq_x", "eq_edge", "eq_margin",
@@ -78,6 +84,9 @@ class LayoutEditor(Gtk.Window):
         self._inspector_open = False
         self._gallery_open = False
         self._pill_tab = "look"
+        self._preview_wait_anim = 0.0
+        self._wait_hover_hold_until = 0.0
+        self._demo_words_cache: tuple[str, list[WordSpan]] = ("", [])
         self._closing = False
         self._history = ThemeHistory(limit=40)
         self._before_snap = snapshot_current_theme()
@@ -104,6 +113,7 @@ class LayoutEditor(Gtk.Window):
         self._style_flash = 0.0
         self._style_flash_target = "pill"
         self._anim_vals: dict[str, tuple[float, float]] = {}
+        self._seg_state: dict[str, dict[str, float | None]] = {}
         self._last_anim_t = time.monotonic()
 
         self._panel_xy: list[float] | None = None
@@ -115,6 +125,7 @@ class LayoutEditor(Gtk.Window):
         self._drag_mode: str | None = None
         self._drag_recorded = False
         self._drag_slider: tuple | None = None
+        self._drag_seg_kind: str | None = None
         self._drag_start = (0.0, 0.0)
         self._drag_orig: dict[str, object] = {}
         self._hover_target: str | None = None
@@ -199,6 +210,63 @@ class LayoutEditor(Gtk.Window):
         cur = self._anim_vals.get(key, (target, target))[0]
         self._anim_vals[key] = (cur, target)
         return cur
+
+    def get_seg_anim(self, key: str, target_idx: float) -> tuple[float, float, float]:
+        return _get_seg_anim(self._seg_state, key, target_idx)
+
+    def _clear_seg_drag(self) -> None:
+        self._drag_seg_kind = None
+        for st in self._seg_state.values():
+            st["drag_pos"] = None
+
+    def _apply_seg_value(self, kind: str, payload) -> None:
+        if kind == "pill_tab":
+            self._pill_tab = str(payload)
+        elif kind == "pill_romanize" and APP_SETTINGS.get("pill_romanize") != str(payload):
+            APP_SETTINGS["pill_romanize"] = str(payload)
+            save_settings(APP_SETTINGS, immediate=False)
+            if hasattr(self.parent, "sync"):
+                self.parent.sync.clear_snapshot()
+            self._wait_hover_hold_until = 0.0
+            self._style_flash = 0.7
+            self._style_flash_target = "pill"
+        elif kind == "pill_wait_style":
+            self._wait_hover_hold_until = time.monotonic() + 1.2
+            if APP_SETTINGS.get("pill_wait_style") != str(payload):
+                APP_SETTINGS["pill_wait_style"] = str(payload)
+                save_settings(APP_SETTINGS, immediate=False)
+                self._style_flash = 0.7
+                self._style_flash_target = "pill"
+        elif kind == "pill_wait_morph":
+            self._wait_hover_hold_until = time.monotonic() + 1.2
+            if APP_SETTINGS.get("pill_wait_morph") != str(payload):
+                APP_SETTINGS["pill_wait_morph"] = str(payload)
+                save_settings(APP_SETTINGS, immediate=False)
+                self._style_flash = 0.7
+                self._style_flash_target = "pill"
+        elif kind == "border_mode" and APP_SETTINGS.get("pill_border_mode") != str(payload):
+            APP_SETTINGS["pill_border_mode"] = str(payload)
+            save_settings(APP_SETTINGS, immediate=False)
+            self._style_flash = 0.7
+            self._style_flash_target = "pill"
+        elif kind == "eq_color_mode" and APP_SETTINGS.get("eq_color_mode") != str(payload):
+            APP_SETTINGS["eq_color_mode"] = str(payload)
+            save_settings(APP_SETTINGS, immediate=False)
+            self._style_flash = 0.7
+            self._style_flash_target = "eq"
+        elif kind == "eq_edge" and APP_SETTINGS.get(self._eq_key("eq_edge")) != str(payload):
+            APP_SETTINGS[self._eq_key("eq_edge")] = str(payload)
+            APP_SETTINGS[self._eq_key("eq_margin")] = 0
+            APP_SETTINGS[self._eq_key("eq_x")] = 0.5
+            save_settings(APP_SETTINGS, immediate=False)
+            self._style_flash = 0.85
+            self._style_flash_target = "eq"
+
+    def _apply_seg_drag(self, kind: str, ex: float) -> None:
+        chosen = compute_seg_drag(self._ui_hitboxes, self._seg_state, kind, ex)
+        if chosen is not None:
+            self._apply_seg_value(kind, chosen)
+        self.queue_draw()
 
     def _set_status(self, msg: str) -> None:
         self._theme_status = msg
@@ -446,12 +514,12 @@ class LayoutEditor(Gtk.Window):
             return min(raw_h, max(320.0, self.mon_h - 88.0))
         if target == "pill":
             if self._pill_tab == "font":
-                return 14.0 + 40.0 + 34.0 + 36.0 + 3 * 27.0 + 8.0 + 28.0 + 14.0
+                return 14.0 + 40.0 + 34.0 + 36.0 + 3 * 27.0 + 8.0 + 36.0 + 18.0 + 34.0 + 18.0 + 26.0 + 14.0
             if self._pill_tab == "sync":
                 return 14.0 + 40.0 + 34.0 + 2 * 27.0 + 8.0 + 28.0 + 14.0
             extra = (4.0 + 3 * 27.0) if APP_SETTINGS.get("pill_style", "glass") == "custom" else 0.0
             border_extra = 4.0 + 30.0 + 2 * 27.0 + (27.0 if APP_SETTINGS.get("pill_border_mode", "auto") == "custom" else 0.0)
-            return 14.0 + 40.0 + 34.0 + 50.0 + 4 * 27.0 + extra + border_extra + 8.0 + 28.0 + 14.0
+            return 14.0 + 40.0 + 34.0 + 50.0 + 4 * 27.0 + extra + border_extra + 8.0 + 36.0 + 18.0 + 26.0 + 14.0
         eq_color_extra = 27.0 if APP_SETTINGS.get("eq_color_mode", "cover") == "custom" else 0.0
         return 14.0 + 40.0 + 50.0 + 36.0 + 6 * 27.0 + 30.0 + eq_color_extra + 8.0 + 28.0 + 14.0
 
@@ -520,9 +588,47 @@ class LayoutEditor(Gtk.Window):
             elif cur_v != tgt_v:
                 self._anim_vals[ak] = (tgt_v, tgt_v)
 
-        if self._inspector_open or (not self._is_sec and APP_SETTINGS.get("pill_style", "glass") in ("glass", "neon", "aurora")):
+        if step_seg_springs(self._seg_state, self._drag_seg_kind, dt):
+            changed = True
+
+        in_wait = self._want_wait_preview(t)
+        tgt_wait = 1.0 if in_wait else 0.0
+        if tgt_wait > self._preview_wait_anim:
+            self._preview_wait_anim = min(1.0, self._preview_wait_anim + dt / 0.42)
+            changed = True
+        elif tgt_wait < self._preview_wait_anim:
+            self._preview_wait_anim = max(0.0, self._preview_wait_anim - dt / 0.38)
+            changed = True
+
+        if in_wait or (not self._is_sec and APP_SETTINGS.get("pill_style", "glass") in ("glass", "neon", "aurora")):
             changed = True
         return changed
+
+    def _want_wait_preview(self, now_t: float | None = None) -> bool:
+        if not (
+            self._inspector_open
+            and self._inspector_target == "pill"
+            and self._pill_tab == "font"
+            and self._subview is None
+            and not self._gallery_open
+        ):
+            self._wait_hover_hold_until = 0.0
+            return False
+        t = time.monotonic() if now_t is None else now_t
+        hov = str(self._hover_ctrl or "")
+        hov_wait = hov.startswith(("pill_wait_style:", "pill_wait_morph:", "toggle:show_embers"))
+        hov_text = (
+            hov.startswith(("pick_font:", "reset_font:", "pill_romanize:"))
+            or ("slider:" in hov and any(f"'{k}'" in hov for k in ("font_size", "glow_intensity", "word_swell")))
+        )
+        drag_wait = self._drag_seg_kind in ("pill_wait_style", "pill_wait_morph")
+        if drag_wait or hov_wait:
+            self._wait_hover_hold_until = t + 0.26
+            return True
+        if hov_text:
+            self._wait_hover_hold_until = 0.0
+            return False
+        return t < self._wait_hover_hold_until
 
     def _pill_rect(self) -> tuple[float, float, float, float]:
         _op, _rad, sc, mw = active_pill_geom()
@@ -619,6 +725,8 @@ class LayoutEditor(Gtk.Window):
         frac = clamp((x - sx) / max(1.0, sw), 0.0, 1.0)
         val = clamp(round((lo + frac * (hi - lo)) / step) * step, lo, hi)
         APP_SETTINGS[key] = int(round(val)) if is_int else round(val, 4)
+        if key in ("font_size", "glow_intensity", "word_swell"):
+            self._wait_hover_hold_until = 0.0
         save_settings(APP_SETTINGS, immediate=False)
         self.queue_draw()
 
@@ -779,6 +887,7 @@ class LayoutEditor(Gtk.Window):
             self._record_undo()
             APP_SETTINGS["font_family"] = str(payload)
             save_settings(APP_SETTINGS, immediate=True)
+            self._wait_hover_hold_until = 0.0
             self._style_flash = 0.85
             self._style_flash_target = "pill"
             self._subview = None
@@ -804,20 +913,11 @@ class LayoutEditor(Gtk.Window):
         elif kind == "back_gallery":
             self._gallery_open = False
             self._gallery_scroll = 0.0
-        elif kind == "pill_tab":
-            self._pill_tab = str(payload)
-        elif kind == "border_mode":
-            self._record_undo()
-            APP_SETTINGS["pill_border_mode"] = str(payload)
-            save_settings(APP_SETTINGS, immediate=True)
-            self._style_flash = 0.7
-            self._style_flash_target = "pill"
-        elif kind == "eq_color_mode":
-            self._record_undo()
-            APP_SETTINGS["eq_color_mode"] = str(payload)
-            save_settings(APP_SETTINGS, immediate=True)
-            self._style_flash = 0.7
-            self._style_flash_target = "eq"
+        elif kind in ("pill_tab", "pill_romanize", "pill_wait_style", "pill_wait_morph", "border_mode", "eq_color_mode", "eq_edge"):
+            if kind != "pill_tab":
+                self._record_undo()
+            self._drag_seg_kind = kind
+            self._apply_seg_drag(kind, ex)
         elif kind == "pick_font":
             self._open_font_picker()
         elif kind == "reset_font":
@@ -825,6 +925,7 @@ class LayoutEditor(Gtk.Window):
             APP_SETTINGS["font_family"] = ""
             APP_SETTINGS["font_size"] = 0
             save_settings(APP_SETTINGS, immediate=True)
+            self._wait_hover_hold_until = 0.0
             self._style_flash = 0.7
             self._style_flash_target = "pill"
         elif kind == "theme_save_new":
@@ -865,14 +966,6 @@ class LayoutEditor(Gtk.Window):
         elif kind == "reset_target":
             self._record_undo()
             self._reset_target(str(payload))
-        elif kind == "eq_edge":
-            self._record_undo()
-            APP_SETTINGS[self._eq_key("eq_edge")] = str(payload)
-            APP_SETTINGS[self._eq_key("eq_margin")] = 0
-            APP_SETTINGS[self._eq_key("eq_x")] = 0.5
-            save_settings(APP_SETTINGS, immediate=True)
-            self._style_flash = 0.85
-            self._style_flash_target = "eq"
         elif kind == "pill_style":
             self._record_undo()
             APP_SETTINGS["pill_style"] = payload
@@ -904,6 +997,8 @@ class LayoutEditor(Gtk.Window):
         elif kind == "toggle":
             self._record_undo()
             APP_SETTINGS[payload] = not bool(APP_SETTINGS.get(payload, True))
+            if payload == "show_embers" and APP_SETTINGS[payload]:
+                self._wait_hover_hold_until = time.monotonic() + 1.2
             save_settings(APP_SETTINGS, immediate=True)
             self._style_flash = 0.65
             self._style_flash_target = self._inspector_target or "pill"
@@ -977,10 +1072,14 @@ class LayoutEditor(Gtk.Window):
         return False
 
     def on_release(self, _widget, _event) -> bool:
-        dirty = self._drag_target is not None or self._drag_slider is not None
+        dirty = self._drag_target is not None or self._drag_slider is not None or self._drag_seg_kind is not None
         if self._drag_slider is not None:
             self._drag_slider = None
             save_settings(APP_SETTINGS, immediate=True)
+        if self._drag_seg_kind is not None:
+            if self._drag_seg_kind != "pill_tab":
+                save_settings(APP_SETTINGS, immediate=True)
+            self._clear_seg_drag()
         if self._drag_target is not None:
             if self._drag_target != "panel":
                 save_settings(APP_SETTINGS, immediate=True)
@@ -996,8 +1095,16 @@ class LayoutEditor(Gtk.Window):
         if self._closing:
             return True
         ex, ey = event.x, event.y
+        if not (event.state & Gdk.ModifierType.BUTTON1_MASK):
+            if self._drag_seg_kind is not None or self._drag_slider is not None:
+                self._drag_slider = None
+                self._clear_seg_drag()
+                self.queue_draw()
         if self._drag_slider is not None:
             self._apply_slider_x(self._drag_slider, ex)
+            return True
+        if self._drag_seg_kind is not None:
+            self._apply_seg_drag(self._drag_seg_kind, ex)
             return True
 
         self._snap_x = None
@@ -1165,12 +1272,25 @@ class LayoutEditor(Gtk.Window):
         cr.move_to(bx + 9.0, by + 5.0)
         PangoCairo.show_layout(cr, layout)
 
+    def _demo_word_spans(self, txt: str) -> list[WordSpan]:
+        if self._demo_words_cache[0] == txt:
+            return self._demo_words_cache[1]
+        matches = list(re.finditer(r"\S+", txt))
+        n = max(1, len(matches))
+        spans = [
+            WordSpan(start=i / n, end=(i + 1) / n, text=m.group(0), char_start=m.start(), char_end=m.end())
+            for i, m in enumerate(matches)
+        ]
+        self._demo_words_cache = (txt, spans)
+        return spans
+
     def _draw_box(self, cr, rect: tuple[float, float, float, float], target: str, accent, oa: float) -> None:
         rx, ry, rw, rh = rect
         active = (self._drag_target == target) or (self._hover_target == target) or (self._inspector_open and self._inspector_target == target)
         ar, ag, ab = accent
         flash = self._style_flash if self._style_flash_target == target else 0.0
         edge = self._eq_edge()
+        now_t = time.monotonic()
 
         if target == "eq":
             rounded_rect(cr, rx, ry, rw, rh, 10.0)
@@ -1180,7 +1300,7 @@ class LayoutEditor(Gtk.Window):
             cr.clip()
             cr.translate(rx, ry)
             sample = self.parent.smooth if any(v > 0.02 for v in self.parent.smooth) else [
-                0.18 + 0.34 * abs(math.sin(i * 0.23)) for i in range(len(self.parent.smooth) or 72)
+                0.16 + 0.34 * abs(math.sin(i * 0.23 - now_t * 2.4)) for i in range(len(self.parent.smooth) or 72)
             ]
             eq_h_val = float(APP_SETTINGS.get(self._eq_key("eq_height"), EQ_HEIGHT))
             draw_equalizer_bars(
@@ -1195,31 +1315,133 @@ class LayoutEditor(Gtk.Window):
             box_r = clamp(p_rad_cfg, 6.0, 22.0) * sc
             p_st = str(APP_SETTINGS.get("pill_style", "glass"))
             stops = getattr(self.parent, "cur_stops", [accent, accent, accent])
-            draw_pill_surface(
-                cr, rx, ry, rw, rh, box_r, p_st, p_op_cfg, stops, accent, oa,
-                blur_surf=self.parent.lyrics_bar.blur_surf,
-                blur_win_xy=(0.0, 0.0),
-                mon_size=(self.mon_w, self.mon_h),
-            )
-            has_wave = bool(APP_SETTINGS.get("show_mini_wave", True))
-            if has_wave:
-                wx0 = rx + 14.0 * sc
-                smooth = self.parent.smooth
-                for bi in range(5):
-                    lv = smooth[min(len(smooth) - 1, bi * 8)] if smooth else (0.25 + 0.18 * (bi % 3))
-                    bh = max(3.0, min(16.0, 3.0 + lv * 16.0)) * sc
-                    rounded_rect(cr, wx0 + bi * 4.2 * sc, ry + (rh - bh) * 0.5, 2.4 * sc, bh, 1.2 * sc)
-                    cr.set_source_rgba(ar, ag, ab, 0.90 * oa)
-                    cr.fill()
-            preview_txt = self.parent.lyrics_bar.cur_line or tr("sample_line")
-            p_fg, _, _ = pill_ink_colors(p_st, 0.0)
-            p_fam = str(APP_SETTINGS.get("font_family") or "").strip() or "Adwaita Sans"
-            p_fsz = int(APP_SETTINGS.get("font_size") or 0) or 10
-            preview_font = Pango.FontDescription(f"{p_fam} SemiBold {max(8.5, min(20.0, p_fsz * 0.9)):g}")
-            draw_pango_text(
-                cr, preview_txt, rx + rw * 0.5 + (8.0 * sc if has_wave else 0.0), ry + rh * 0.5,
-                preview_font, self._font_opts, 0.96 * oa, color=p_fg,
-            )
+            lb = self.parent.lyrics_bar
+            hov = str(self._hover_ctrl or "")
+            wk = ease_in_out_cubic(clamp(self._preview_wait_anim, 0.0, 1.0))
+            if self._preview_wait_anim <= 0.003 and self._want_wait_preview():
+                # Fallback if rendered synchronously in tests without step_animation
+                wk = 1.0
+
+            bw_add = bh_add = r_morph = breath_wave = wait_tilt = 0.0
+            saved_p = lb.display_progress
+            saved_pl = lb.is_playing
+            saved_lt = lb._line_times
+            saved_e = lb.energy
+            saved_mb = list(lb.mini_bars)
+            saved_widx = lb._wait_cycle_idx
+            saved_ws = APP_SETTINGS.get("pill_wait_style")
+            saved_wm = APP_SETTINGS.get("pill_wait_morph")
+            try:
+                if wk > 0.005:
+                    if hov.startswith("pill_wait_style:"):
+                        APP_SETTINGS["pill_wait_style"] = hov.split(":", 1)[1]
+                    elif hov.startswith("pill_wait_morph:"):
+                        APP_SETTINGS["pill_wait_morph"] = hov.split(":", 1)[1]
+
+                has_live_audio = self.parent.spotify.playing and any(v > 0.02 for v in self.parent.smooth)
+                if not has_live_audio:
+                    lb.mini_bars = [0.22 + 0.24 * (0.5 + 0.5 * math.sin(now_t * (2.6 + bi * 0.45) - bi * 0.9)) for bi in range(5)]
+                    lb.energy = 0.24 + 0.16 * (0.5 + 0.5 * math.sin(now_t * 2.2))
+
+                px_d, py_d, pw_d, ph_d, pr_d = rx, ry, rw, rh, box_r
+                if wk > 0.003:
+                    loop_idx, frac_p = divmod(now_t * 0.22, 1.0)
+                    lb.display_progress = frac_p
+                    lb.is_playing = True
+                    lb._line_times = []
+                    is_auto_cycle = (
+                        APP_SETTINGS.get("pill_wait_style", "auto") == "auto"
+                        or APP_SETTINGS.get("pill_wait_morph", "auto") == "auto"
+                    )
+                    if is_auto_cycle:
+                        lb._wait_cycle_idx = int(loop_idx)
+                        wait_env = min(1.0, min(frac_p, 1.0 - frac_p) / 0.08)
+                    else:
+                        wait_env = 1.0
+                    bw_add, bh_add, r_morph, breath_wave, wait_tilt = lb.waiting_shape_deltas(now_t, wait_env)
+                    wait_tilt *= wk
+                    tgt_w = (128.0 + bw_add) * sc
+                    tgt_h = (36.0 + bh_add) * sc
+                    tgt_r = (p_rad_cfg + r_morph) * sc
+                    pw_d = rw + (tgt_w - rw) * wk
+                    ph_d = rh + (tgt_h - rh) * wk
+                    pcx = rx + rw * 0.5
+                    pcy = ry + rh * 0.5
+                    px_d = pcx - pw_d * 0.5
+                    py_d = pcy - ph_d * 0.5
+                    pr_d = max(10.0, min(ph_d * 0.5, box_r + (tgt_r - box_r) * wk))
+
+                cr.save()
+                if abs(wait_tilt) > 0.0005:
+                    cr.translate(px_d + pw_d * 0.5, py_d + ph_d * 0.5)
+                    cr.rotate(wait_tilt)
+                    cr.translate(-(px_d + pw_d * 0.5), -(py_d + ph_d * 0.5))
+                draw_pill_surface(
+                    cr, px_d, py_d, pw_d, ph_d, pr_d, p_st, p_op_cfg, stops, accent, oa,
+                    energy=max(lb.energy, (0.04 + 0.14 * breath_wave) * wk),
+                    blur_surf=lb.blur_surf,
+                    blur_win_xy=(0.0, 0.0),
+                    mon_size=(self.mon_w, self.mon_h),
+                )
+
+                text_a = max(0.0, 1.0 - wk * 2.15)
+                wait_a = max(0.0, (wk - 0.36) / 0.64)
+                cr.save()
+                rounded_rect(cr, px_d + 8.0, py_d + 2.0, max(12.0, pw_d - 16.0), max(12.0, ph_d - 4.0), max(8.0, pr_d - 2.0))
+                cr.clip()
+
+                if wait_a > 0.01:
+                    lb.draw_embers(cr, px_d + pw_d * 0.5, py_d + ph_d * 0.5, oa * wait_a, dot_spread=max(14.5, min(21.5, 18.0 + bw_add * 0.22)))
+
+                if text_a > 0.01:
+                    txt_sc = 0.94 + 0.06 * (1.0 - wk)
+                    if abs(txt_sc - 1.0) > 0.002:
+                        tcx, tcy = px_d + pw_d * 0.5, py_d + ph_d * 0.5
+                        cr.translate(tcx, tcy)
+                        cr.scale(txt_sc, txt_sc)
+                        cr.translate(-tcx, -tcy)
+                    has_wave = bool(APP_SETTINGS.get("show_mini_wave", True))
+                    if has_wave:
+                        wx0 = px_d + 14.0 * sc
+                        for bi, lv in enumerate(lb.mini_bars):
+                            bh = max(3.0, min(16.0, 3.0 + lv * 16.0)) * sc
+                            rounded_rect(cr, wx0 + bi * 4.2 * sc, py_d + (ph_d - bh) * 0.5, 2.4 * sc, bh, 1.2 * sc)
+                            cr.set_source_rgba(ar, ag, ab, 0.90 * oa * text_a)
+                            cr.fill()
+                    preview_txt = lb.cur_line or tr("sample_line")
+                    if str(APP_SETTINGS.get("pill_romanize", "off")) == "replace":
+                        preview_txt = romanize_text(preview_txt) or preview_txt
+                    p_fg, use_dark_ink, custom_fg_arg = pill_ink_colors(p_st, 0.0)
+                    p_fam = str(APP_SETTINGS.get("font_family") or "").strip() or "Adwaita Sans"
+                    p_fsz = int(APP_SETTINGS.get("font_size") or 0) or 10
+                    q_sz = round(max(8.5, min(22.0, p_fsz * 0.92 * sc)) * 2.0) / 2.0
+                    preview_font = Pango.FontDescription(f"{p_fam} SemiBold {q_sz:g}")
+                    demo_p = (now_t * 0.26) % 1.0
+                    demo_spans = self._demo_word_spans(preview_txt)
+                    lb.renderer.draw_karaoke_line(
+                        cr, preview_txt, px_d + pw_d * 0.5 + (8.0 * sc if has_wave else 0.0), py_d + ph_d * 0.5,
+                        max(80.0, pw_d - (56.0 if has_wave else 44.0) * sc), 0.96 * oa * text_a,
+                        demo_p, demo_spans, demo_p, accent, preview_font,
+                        allow_lift=True, line_only=False, dark_text=use_dark_ink, fg_rgb=custom_fg_arg,
+                    )
+
+                cr.restore()
+                cr.restore()
+            finally:
+                lb.display_progress = saved_p
+                lb.is_playing = saved_pl
+                lb._line_times = saved_lt
+                lb.energy = saved_e
+                lb.mini_bars = saved_mb
+                lb._wait_cycle_idx = saved_widx
+                if saved_ws is not None:
+                    APP_SETTINGS["pill_wait_style"] = saved_ws
+                else:
+                    APP_SETTINGS.pop("pill_wait_style", None)
+                if saved_wm is not None:
+                    APP_SETTINGS["pill_wait_morph"] = saved_wm
+                else:
+                    APP_SETTINGS.pop("pill_wait_morph", None)
 
         if flash > 0.01:
             rounded_rect(cr, rx, ry, rw, rh, box_r)

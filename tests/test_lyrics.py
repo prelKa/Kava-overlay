@@ -402,6 +402,27 @@ class TestLyricsParsing(unittest.TestCase):
         finally:
             APP_SETTINGS["use_lyricsplus"] = old_val
 
+    def test_pick_lrclib_prefers_native_cjk_over_romaji(self) -> None:
+        results = [
+            {
+                "artistName": "Plastic Tree",
+                "trackName": "スライド.",
+                "albumName": "Single Collection",
+                "duration": 261,
+                "syncedLyrics": "[00:17.23] Miruku wo nonde furafura no boku wa",
+            },
+            {
+                "artistName": "Plastic Tree",
+                "trackName": "スライド.",
+                "albumName": "Single Collection",
+                "duration": 261,
+                "syncedLyrics": "[00:17.48] ミルクを飲んでフラフラの僕は",
+            },
+        ]
+        syn, _ = pick_lrclib_match(results, "Plastic Tree", "スライド.", "Single Collection", 261)
+        self.assertIsNotNone(syn)
+        self.assertIn("ミルクを飲んで", syn)
+
 
 if __name__ == "__main__":
     unittest.main()

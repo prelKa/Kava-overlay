@@ -346,6 +346,10 @@ def align_lines_to_reference(
             WordSpan(max(0.0, w.start + shift), max(0.04, w.end + shift), w.text, w.char_start, w.char_end)
             for w in ln.bg_words
         ]
+        srw = [
+            WordSpan(max(0.0, w.start + shift), max(0.04, w.end + shift), w.text, w.char_start, w.char_end)
+            for w in ln.roman_words
+        ]
         aligned.append(
             LyricLine(
                 start=new_st,
@@ -355,6 +359,8 @@ def align_lines_to_reference(
                 bg_text=ln.bg_text,
                 bg_words=sbw,
                 is_synthetic_words=ln.is_synthetic_words,
+                roman_text=ln.roman_text,
+                roman_words=srw,
             )
         )
     for i in range(len(aligned) - 1):
@@ -377,6 +383,10 @@ def scale_lines(lines: list[LyricLine], factor: float) -> list[LyricLine]:
             WordSpan(w.start * factor, w.end * factor, w.text, w.char_start, w.char_end)
             for w in ln.bg_words
         ]
+        srw = [
+            WordSpan(w.start * factor, w.end * factor, w.text, w.char_start, w.char_end)
+            for w in ln.roman_words
+        ]
         scaled.append(
             LyricLine(
                 start=ln.start * factor,
@@ -386,6 +396,8 @@ def scale_lines(lines: list[LyricLine], factor: float) -> list[LyricLine]:
                 bg_text=ln.bg_text,
                 bg_words=sbw,
                 is_synthetic_words=ln.is_synthetic_words,
+                roman_text=ln.roman_text,
+                roman_words=srw,
             )
         )
     return scaled
@@ -470,6 +482,33 @@ def lines_text_match(a_lines: Iterable[LyricLine], b_lines: Iterable[LyricLine])
     return (len(wa & wb) / max(1, min(len(wa), len(wb)))) >= 0.25
 
 
+def _has_cjk_chars(text: str) -> bool:
+    return bool(text and (CJK_KANA_RE.search(text) or CJK_HAN_RE.search(text)))
+
+
+def _is_interleaved_bilingual_lrc(lrc_text: str) -> bool:
+    pairs: list[tuple[float, bool]] = []
+    for raw_line in lrc_text.splitlines():
+        m = LRC_LINE_RE.match(raw_line.strip())
+        if not m:
+            continue
+        body = WORD_TAG_RE.sub("", m.group(3)).strip()
+        if not body or INST_ONLY_RE.match(body):
+            continue
+        t = int(m.group(1)) * 60.0 + float(m.group(2))
+        pairs.append((t, _has_cjk_chars(body)))
+        if len(pairs) >= 16:
+            break
+    if len(pairs) < 6:
+        return False
+    pairs.sort(key=lambda x: x[0])
+    mixed_close = sum(
+        1 for i in range(len(pairs) - 1)
+        if abs(pairs[i + 1][0] - pairs[i][0]) <= 0.18 and pairs[i + 1][1] != pairs[i][1]
+    )
+    return mixed_close >= 2
+
+
 def pick_lrclib_match(
     results: list[dict],
     artist: str,
@@ -478,13 +517,33 @@ def pick_lrclib_match(
     duration_s: float,
     max_dur_diff: float = 8.0,
     allow_unique_dur: bool = False,
+    prefer_cjk: bool | None = None,
 ) -> tuple[str | None, str | None]:
-    del album
+    want_cjk = _has_cjk_chars(clean_title) or _has_cjk_chars(artist) if prefer_cjk is None else bool(prefer_cjk)
+    album_norm = norm_text(album or "")
     plain_fb: str | None = None
-    enhanced_match: str | None = None
-    synced_match: str | None = None
+    best_enhanced: tuple[float, str] | None = None
+    best_synced: tuple[float, str] | None = None
     unique_candidates: list[dict] = []
     title_norm = norm_text(clean_title)
+
+    def _score_sync(item: dict, syn: str) -> float:
+        score = 0.0
+        item_dur = float(item.get("duration") or 0)
+        if duration_s > 0 and item_dur > 0:
+            score -= abs(item_dur - duration_s) * 2.5
+        if album_norm and norm_text(item.get("albumName") or "") == album_norm:
+            score += 12.0
+        if want_cjk:
+            has_cjk_body = _has_cjk_chars(syn)
+            if has_cjk_body:
+                score += 40.0
+                if _is_interleaved_bilingual_lrc(syn):
+                    score -= 18.0
+            else:
+                score -= 20.0
+        return score
+
     for item in results:
         item_artist = item.get("artistName") or ""
         item_title_raw = CLEAN_TITLE_RE.sub("", item.get("trackName") or "").strip()
@@ -496,20 +555,22 @@ def pick_lrclib_match(
         if artist_matches(artist, item_artist):
             syn = item.get("syncedLyrics")
             if syn:
+                sc = _score_sync(item, syn)
                 if WORD_TAG_RE.search(syn):
-                    enhanced_match = syn
-                    break
-                if synced_match is None:
-                    synced_match = syn
+                    if best_enhanced is None or sc > best_enhanced[0]:
+                        best_enhanced = (sc, syn)
+                else:
+                    if best_synced is None or sc > best_synced[0]:
+                        best_synced = (sc, syn)
             elif not plain_fb and item.get("plainLyrics"):
                 plain_fb = item["plainLyrics"]
         elif allow_unique_dur and duration_s > 0 and item.get("syncedLyrics"):
             if norm_text(item_title_raw) == title_norm and abs(item_dur - duration_s) <= 3:
                 unique_candidates.append(item)
-    if enhanced_match:
-        return enhanced_match, None
-    if synced_match:
-        return synced_match, None
+    if best_enhanced:
+        return best_enhanced[1], None
+    if best_synced:
+        return best_synced[1], None
     if allow_unique_dur and unique_candidates:
         distinct_artists = {norm_lat(c.get("artistName") or "") for c in unique_candidates}
         if len(distinct_artists) == 1:
@@ -625,6 +686,39 @@ def parse_ttml_lyrics(ttml: str, duration_s: float = 0.0) -> tuple[list[LyricLin
         if bdur > dur_f + 12 or bdur < dur_f * 0.45:
             return [], False
 
+    # Optional Apple Music / BetterLyrics <transliterations><text for="L...">
+    translit_map: dict[str, tuple[str, list[tuple[float, float, str]]]] = {}
+    for el in root.iter():
+        if el.tag.endswith("transliteration"):
+            for tel in el:
+                if not tel.tag.endswith("text"):
+                    continue
+                fkey = tel.attrib.get("for") or ""
+                if not fkey or fkey in translit_map:
+                    continue
+                t_parts: list[str] = []
+                t_raw: list[tuple[float, float, str]] = []
+                if tel.text and tel.text.strip():
+                    t_parts.append(tel.text)
+                sub_spans = [c for c in tel if c.tag.endswith("span")]
+                if sub_spans:
+                    for sp in sub_spans:
+                        wt = parse_ttml_time(sp.attrib.get("begin"))
+                        we = parse_ttml_time(sp.attrib.get("end"))
+                        inner = sp.text or ""
+                        tail = sp.tail or ""
+                        if inner or tail:
+                            t_parts.append(inner + tail)
+                            if wt is not None and inner.strip():
+                                t_raw.append((wt, max(wt + 0.04, we or (wt + 0.2)), inner))
+                else:
+                    plain_t = "".join(tel.itertext())
+                    if plain_t.strip():
+                        t_parts.append(plain_t)
+                joined_t = re.sub(r"[ \t]{2,}", " ", "".join(t_parts)).strip()
+                if joined_t:
+                    translit_map[fkey] = (joined_t, t_raw)
+
     lines: list[LyricLine] = []
     for p in body.iter():
         if not p.tag.endswith("p"):
@@ -634,13 +728,25 @@ def parse_ttml_lyrics(ttml: str, duration_s: float = 0.0) -> tuple[list[LyricLin
         if st is None:
             continue
         eff_en = max(st + 0.3, en) if en is not None else st + 2.5
+        pkey = ""
+        for ak, av in p.attrib.items():
+            if ak.endswith("key") or ak == "key":
+                pkey = av or ""
+                break
+        rom_entry = translit_map.get(pkey) if pkey else None
+        rom_txt = rom_entry[0] if rom_entry else ""
+        rom_raw = rom_entry[1] if rom_entry else []
+
         spans = [c for c in p if c.tag.endswith("span")]
         if not spans:
             raw_txt = "".join(p.itertext()).strip()
             main_txt, bg_txt = split_bg_vocal(raw_txt)
             if INST_ONLY_RE.match(main_txt):
                 main_txt, bg_txt = "", ""
-            lines.append(LyricLine(start=st, end=eff_en, text=main_txt, bg_text=bg_txt))
+            if rom_txt == main_txt:
+                rom_txt = ""
+            rom_words = anchor_spans_to_text(rom_raw, rom_txt) if (is_word and rom_txt and rom_raw) else []
+            lines.append(LyricLine(start=st, end=eff_en, text=main_txt, bg_text=bg_txt, roman_text=rom_txt, roman_words=rom_words))
             continue
 
         main_parts: list[str] = []
@@ -691,6 +797,9 @@ def parse_ttml_lyrics(ttml: str, duration_s: float = 0.0) -> tuple[list[LyricLin
 
         words = anchor_spans_to_text(main_raw, full_main) if (is_word and main_raw and full_main) else []
         bg_words = anchor_spans_to_text(bg_raw, bg_txt) if (is_word and bg_raw and bg_txt) else []
+        if rom_txt == full_main:
+            rom_txt = ""
+        rom_words = anchor_spans_to_text(rom_raw, rom_txt) if (is_word and rom_txt and rom_raw) else []
         if words:
             eff_en = max(eff_en, words[-1].end)
         lines.append(
@@ -701,6 +810,8 @@ def parse_ttml_lyrics(ttml: str, duration_s: float = 0.0) -> tuple[list[LyricLin
                 words=words,
                 bg_text=bg_txt,
                 bg_words=bg_words,
+                roman_text=rom_txt,
+                roman_words=rom_words,
             )
         )
 

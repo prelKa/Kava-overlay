@@ -33,6 +33,8 @@ class LyricLine:
     bg_text: str = ""
     bg_words: list[WordSpan] = field(default_factory=list)
     is_synthetic_words: bool = False
+    roman_text: str = ""
+    roman_words: list[WordSpan] = field(default_factory=list)
 
     @property
     def has_real_words(self) -> bool:

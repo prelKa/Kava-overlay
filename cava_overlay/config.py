@@ -105,6 +105,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "use_lyricsplus": True,
     "use_lrclib": True,
     "auto_sync": True,
+    "pill_romanize": "off",
+    "pill_wait_style": "auto",
+    "pill_wait_morph": "auto",
     "word_fallback_sweep": False,
     "clear_cache_ts": 0,
 }
@@ -235,21 +238,48 @@ def load_track_offsets() -> dict[str, int]:
     return out
 
 
-def get_track_sync_offset_ms(track_id: str) -> int:
-    if not track_id:
-        return 0
-    return int(load_track_offsets().get(str(track_id), 0))
+def _source_family(source: str) -> str:
+    s = str(source or "").strip().lower()
+    if not s:
+        return ""
+    for fam in ("betterlyrics", "lyricsplus", "lrclib", "spotify", "spicy"):
+        if s == fam or s.startswith(f"{fam}-"):
+            return fam
+    return s.split("-", 1)[0]
 
 
-def set_track_sync_offset_ms(track_id: str, offset_ms: int) -> int:
+def get_track_sync_offset_ms(track_id: str, source: str = "") -> int:
     if not track_id:
         return 0
     offsets = load_track_offsets()
+    tid = str(track_id)
+    fam = _source_family(source)
+    if fam:
+        scoped = f"{tid}::{fam}"
+        if scoped in offsets:
+            return int(offsets[scoped])
+        legacy = offsets.get(tid)
+        # Do not inherit poisoned giant legacy offsets (>2.5s) across different lyrics sources
+        if legacy is not None and abs(int(legacy)) <= 2500:
+            return int(legacy)
+        return 0
+    return int(offsets.get(tid, 0))
+
+
+def set_track_sync_offset_ms(track_id: str, offset_ms: int, source: str = "") -> int:
+    if not track_id:
+        return 0
+    offsets = load_track_offsets()
+    tid = str(track_id)
+    fam = _source_family(source)
+    key = f"{tid}::{fam}" if fam else tid
     val = max(-10000, min(10000, int(round(offset_ms))))
     if val == 0:
-        offsets.pop(str(track_id), None)
+        offsets.pop(key, None)
     else:
-        offsets[str(track_id)] = val
+        offsets[key] = val
+    if fam:
+        offsets.pop(tid, None)
     try:
         os.makedirs(CONFIG_DIR, exist_ok=True)
         tmp = TRACK_OFFSETS_PATH + ".tmp"

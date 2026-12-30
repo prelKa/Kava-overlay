@@ -68,7 +68,8 @@ from .wallpaper import (  # noqa: E402
 
 _LAYOUT_SYNC_KEYS = (
     "pill_x", "pill_y", "pill_y_offset", "pill_scale", "pill_max_width",
-    "pill_custom_scale", "pill_custom_width", "pill_style",
+    "pill_custom_scale", "pill_custom_width", "pill_style", "pill_romanize",
+    "pill_wait_style", "pill_wait_morph",
     "eq_edge", "eq_height", "eq_width_pct", "eq_x", "eq_margin",
     "sec_eq_edge", "sec_eq_height", "sec_eq_width_pct", "sec_eq_x", "sec_eq_margin",
 )
@@ -291,16 +292,37 @@ class CavaOverlay(Gtk.Window):
     def seek_to_sec(self, sec: float) -> None:
         self.spotify.seek_to_sec(sec)
 
+    def _sync_eq_window(self, ov: TopEqualizerOverlay, mon, pri_geom, desired_edge: str, is_primary: bool) -> TopEqualizerOverlay:
+        if getattr(ov, "edge", None) != desired_edge:
+            was_vis = ov.get_visible()
+            ov.destroy()
+            new_ov = TopEqualizerOverlay(
+                self, mon, pri_geom, from_top=(desired_edge == "top"), is_primary=is_primary
+            )
+            if was_vis and self._layout_editor is None:
+                new_ov.show_all()
+            return new_ov
+        ov.apply_layout()
+        return ov
+
     def apply_layout_live(self) -> None:
         GtkLayerShell.set_layer(
             self.lyrics_bar,
             GtkLayerShell.Layer.TOP if APP_SETTINGS.get("lyrics_on_top", False) else GtkLayerShell.Layer.BOTTOM,
         )
         self.lyrics_bar.apply_layout()
-        if self.main_eq is not None:
-            self.main_eq.apply_layout()
-        for sec in self.secondary_overlays:
-            sec.apply_layout()
+        pri_geom = self._primary_mon.get_geometry() if self._primary_mon is not None else None
+        if self.main_eq is not None and self._primary_mon is not None:
+            want_main = str(APP_SETTINGS.get("eq_edge", "bottom"))
+            if want_main not in ("bottom", "top", "left", "right"):
+                want_main = "bottom"
+            self.main_eq = self._sync_eq_window(self.main_eq, self._primary_mon, pri_geom, want_main, True)
+        for i, sec in enumerate(list(self.secondary_overlays)):
+            default_sec = "top" if sec.from_top else "bottom"
+            want_sec = str(APP_SETTINGS.get("sec_eq_edge", default_sec))
+            if want_sec not in ("bottom", "top", "left", "right"):
+                want_sec = default_sec
+            self.secondary_overlays[i] = self._sync_eq_window(sec, sec._monitor, pri_geom, want_sec, False)
 
     def _layout_monitors(self) -> list:
         mons = []
@@ -386,9 +408,10 @@ class CavaOverlay(Gtk.Window):
     def nudge_track_sync(self, delta_ms: int, toast: bool = True) -> int:
         if not self.current_track_id:
             return 0
-        new_val = set_track_sync_offset_ms(self.current_track_id, self.track_sync_offset_ms + delta_ms)
+        src = getattr(self.lyrics_result, "source", "")
+        new_val = set_track_sync_offset_ms(self.current_track_id, self.track_sync_offset_ms + delta_ms, source=src)
         self.track_sync_offset_ms = new_val
-        log.info("Per-track sync offset for %s: %+dms", self.current_track_id, new_val)
+        log.info("Per-track sync offset for %s (%s): %+dms", self.current_track_id, src or "default", new_val)
         if toast:
             ms_u = tr("ms_unit")
             self.lyrics_bar.show_hud_toast(f"{new_val:+d} {ms_u}")
@@ -398,7 +421,8 @@ class CavaOverlay(Gtk.Window):
     def set_track_sync_exact(self, offset_ms: int) -> int:
         if not self.current_track_id:
             return 0
-        new_val = set_track_sync_offset_ms(self.current_track_id, offset_ms)
+        src = getattr(self.lyrics_result, "source", "")
+        new_val = set_track_sync_offset_ms(self.current_track_id, offset_ms, source=src)
         self.track_sync_offset_ms = new_val
         ms_u = tr("ms_unit")
         self.lyrics_bar.show_hud_toast(f"{new_val:+d} {ms_u}")
@@ -414,7 +438,8 @@ class CavaOverlay(Gtk.Window):
         APP_SETTINGS["sync_offset_ms"] = new_g
         save_settings(APP_SETTINGS, immediate=True)
         if self.current_track_id and self.track_sync_offset_ms != 0:
-            self.track_sync_offset_ms = set_track_sync_offset_ms(self.current_track_id, 0)
+            src = getattr(self.lyrics_result, "source", "")
+            self.track_sync_offset_ms = set_track_sync_offset_ms(self.current_track_id, 0, source=src)
         ms_u = tr("ms_unit")
         self.lyrics_bar.show_hud_toast(tr("global_sync_saved", val=f"{new_g:+d} {ms_u}"))
         self.lyrics_bar.mark_dirty()
@@ -560,6 +585,7 @@ class CavaOverlay(Gtk.Window):
             alternatives=list(res.alternatives) if res.alternatives else [res],
         )
         self.lyrics_times = [ln.start for ln in lines]
+        self.track_sync_offset_ms = get_track_sync_offset_ms(self.current_track_id, res.source)
         self._paused_at = None
         self.sync.reset_for_track()
         self.lyrics_bar.mark_dirty()
@@ -698,6 +724,7 @@ class CavaOverlay(Gtk.Window):
 
         new_layout = tuple(APP_SETTINGS.get(k) for k in _LAYOUT_SYNC_KEYS)
         if new_layout != old_layout or APP_SETTINGS.get("lyrics_on_top", False) != old_top:
+            self.sync.clear_snapshot()
             self.apply_layout_live()
 
         if APP_SETTINGS.get("clear_cache_ts", 0) != old_ts or APP_SETTINGS.get("use_lyricsplus", True) != old_lp:
@@ -769,9 +796,10 @@ class CavaOverlay(Gtk.Window):
                 self.last_pos_poll = now
                 self.spotify.poll_position()
 
+        raw_pos = self.spotify.current_position(now)
         frame, self._paused_at = self.sync.resolve_frame(
             now=now,
-            player_pos=self.spotify.current_position(now),
+            player_pos=raw_pos,
             playing=self.spotify.playing,
             lyrics_result=self.lyrics_result,
             lyrics_times=self.lyrics_times,
@@ -808,6 +836,9 @@ class CavaOverlay(Gtk.Window):
                     track_offset_ms=self.track_sync_offset_ms,
                 )
             self._step_eq_smooth(self.spotify.playing)
+            if self.spotify.playing and self.smooth:
+                self.lyrics_bar.energy = sum(self.smooth[:16]) / 16.0
+                self.lyrics_bar.mini_bars = [sum(self.smooth[i * 10 : (i + 1) * 10]) / 10.0 for i in range(5)]
             ed = self._layout_editor
             animating = ed.step_animation(now)
             if self._layout_editor is None:
@@ -821,6 +852,7 @@ class CavaOverlay(Gtk.Window):
             visible=show_bar,
             is_playing=self.spotify.playing,
             now_pos=frame.now_pos,
+            player_pos=raw_pos,
             line_text=frame.line_text,
             line_words=frame.line_words,
             progress=frame.progress,
@@ -885,7 +917,7 @@ class CavaOverlay(Gtk.Window):
         prev_vis_s = self.eq_vis_sec
 
         tgt_m = 1.0 if (is_playing and APP_SETTINGS.get("show_bottom_cava", True)) else 0.0
-        rate_m = 0.055 if tgt_m > self.eq_vis_main else 0.065
+        rate_m = 0.11 if tgt_m > self.eq_vis_main else 0.08
         if abs(tgt_m - self.eq_vis_main) > 0.004:
             self.eq_vis_main += (tgt_m - self.eq_vis_main) * rate_m
             eq_changed = True
@@ -893,7 +925,7 @@ class CavaOverlay(Gtk.Window):
             self.eq_vis_main = tgt_m
 
         tgt_s = 1.0 if (is_playing and APP_SETTINGS.get("show_secondary_cava", True)) else 0.0
-        rate_s = 0.055 if tgt_s > self.eq_vis_sec else 0.065
+        rate_s = 0.11 if tgt_s > self.eq_vis_sec else 0.08
         if abs(tgt_s - self.eq_vis_sec) > 0.004:
             self.eq_vis_sec += (tgt_s - self.eq_vis_sec) * rate_s
             eq_changed = True

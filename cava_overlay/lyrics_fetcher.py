@@ -18,6 +18,9 @@ from .lyrics_parser import (
     INST_ONLY_RE,
     SPEED_MODS,
     VARIANT_TAG_RE,
+    WORD_TAG_RE,
+    _has_cjk_chars,
+    _is_interleaved_bilingual_lrc,
     align_lines_to_reference,
     anchor_spans_to_text,
     artist_matches,
@@ -464,9 +467,65 @@ def fetch_lyricsplus(artist: str, title: str, album: str, duration_s: float) -> 
     )
 
 
+def _cjk_lrc_matches_plain(syn_lrc: str, ref_plain: str) -> bool:
+    syn_txt = re.sub(r"[\s\W_]+", "", re.sub(r"\[\d+:\d+(?:\.\d+)?\]|<\d+:\d+(?:\.\d+)?>", "", syn_lrc))
+    ref_txt = re.sub(r"[\s\W_]+", "", ref_plain)
+    if len(syn_txt) < 12 or len(ref_txt) < 12:
+        return False
+    grams = {ref_txt[i : i + 4] for i in range(0, min(len(ref_txt), 240) - 3)}
+    if not grams:
+        return False
+    hits = sum(1 for g in grams if g in syn_txt)
+    return (hits / len(grams)) >= 0.35
+
+
+def _find_lrclib_cjk_by_plain(artist: str, duration_s: float, ref_plain: str) -> LyricsResult | None:
+    if not artist or not ref_plain or not _has_cjk_chars(ref_plain):
+        return None
+    try:
+        url = f"https://lrclib.net/api/search?q={urllib.parse.quote(artist)}"
+        results = _http_get_json(url, timeout=4.0)
+    except Exception as exc:
+        log.debug("LRCLIB artist CJK fallback failed for %s: %s", artist, exc)
+        return None
+    if not isinstance(results, list):
+        return None
+    best: tuple[float, str] | None = None
+    for item in results:
+        syn = item.get("syncedLyrics") or ""
+        if not syn or not _has_cjk_chars(syn):
+            continue
+        if not artist_matches(artist, item.get("artistName") or ""):
+            continue
+        item_dur = float(item.get("duration") or 0)
+        if duration_s > 0 and item_dur > 0 and abs(item_dur - duration_s) > 4.5:
+            continue
+        if not _cjk_lrc_matches_plain(syn, ref_plain):
+            continue
+        sc = -abs(item_dur - duration_s) if (duration_s > 0 and item_dur > 0) else 0.0
+        if WORD_TAG_RE.search(syn):
+            sc += 50.0
+        if _is_interleaved_bilingual_lrc(syn):
+            sc -= 20.0
+        if best is None or sc > best[0]:
+            best = (sc, syn)
+    if not best:
+        return None
+    lines, is_word = parse_lrc(best[1])
+    if not lines:
+        return None
+    return LyricsResult(
+        lines=lines,
+        is_synced=True,
+        is_word_synced=is_word,
+        source="lrclib-word" if is_word else "lrclib-line",
+    )
+
+
 def fetch_lrclib(artist: str, title: str, album: str, duration_s: float) -> tuple[LyricsResult | None, str | None]:
     clean_title = CLEAN_TITLE_RE.sub("", title).strip() or title
     req_speed_mods = {v.lower() for v in VARIANT_TAG_RE.findall(title)} & SPEED_MODS
+    want_cjk = _has_cjk_chars(artist) or _has_cjk_chars(title)
     plain_fb: str | None = None
     line_fb: LyricsResult | None = None
 
@@ -503,12 +562,15 @@ def fetch_lrclib(artist: str, title: str, album: str, duration_s: float) -> tupl
     except Exception as exc:
         log.debug("LRCLIB exact get failed for %s - %s: %s", artist, title, exc)
 
-    if line_fb is None:
+    fb_has_cjk = bool(line_fb and any(_has_cjk_chars(ln.text) for ln in line_fb.lines))
+    if line_fb is None or (want_cjk and not fb_has_cjk):
         try:
             url = f"https://lrclib.net/api/search?q={urllib.parse.quote(f'{artist} {clean_title}')}"
             results = _http_get_json(url, timeout=4.5)
             if isinstance(results, list):
-                synced, plain = pick_lrclib_match(results, artist, clean_title, album, duration_s, max_dur_diff=8)
+                synced, plain = pick_lrclib_match(
+                    results, artist, clean_title, album, duration_s, max_dur_diff=8, prefer_cjk=want_cjk
+                )
                 if synced:
                     lines, is_word = parse_lrc(synced)
                     res = LyricsResult(
@@ -519,7 +581,8 @@ def fetch_lrclib(artist: str, title: str, album: str, duration_s: float) -> tupl
                     )
                     if is_word:
                         return res, plain_fb
-                    line_fb = res
+                    if line_fb is None or (want_cjk and _has_cjk_chars(synced) and not fb_has_cjk):
+                        line_fb = res
                 elif req_speed_mods and duration_s:
                     for item in results:
                         if item.get("syncedLyrics") and float(item.get("duration") or 0) > 10:
@@ -605,7 +668,16 @@ def fetch_synced_lyrics(
                 break
             rem = min(rem, sp_rem)
         elif line_ready_at is not None:
-            ln_rem = (line_ready_at + 1.5) - now
+            word_pending = any(
+                f in pending
+                for f in (futs.get("betterlyrics"), futs.get("lyricsplus"), futs.get("spicy"))
+                if f is not None
+            )
+            sp_pending = sp_fut is not None and sp_fut in pending
+            if not word_pending and not sp_pending:
+                break
+            wait_cap = 3.2 if (word_pending and bl_res is None and lp_res is None) else 1.5
+            ln_rem = (line_ready_at + wait_cap) - now
             if ln_rem <= 0.0:
                 break
             rem = min(rem, ln_rem)
@@ -705,6 +777,14 @@ def fetch_synced_lyrics(
         chosen = lp_res
     elif lrc_res and lrc_res.lines:
         chosen = lrc_res
+        if not any(_has_cjk_chars(ln.text) for ln in lrc_res.lines):
+            ref_cjk = sp_plain if (sp_plain and _has_cjk_chars(sp_plain)) else (
+                lrc_plain if (lrc_plain and _has_cjk_chars(lrc_plain)) else None
+            )
+            if ref_cjk:
+                cjk_res = _find_lrclib_cjk_by_plain(artist, duration_s, ref_cjk)
+                if cjk_res and cjk_res.lines:
+                    chosen = cjk_res
     elif lrc_plain:
         chosen = LyricsResult(lines=plain_to_lines(lrc_plain, duration_s), is_synced=False, source="lrclib-plain")
     elif sp_plain:

@@ -89,6 +89,12 @@ if [ ${#missing[@]} -gt 0 ]; then
     fi
 fi
 
+if command -v pip3 >/dev/null 2>&1; then
+    if ! python3 -c "import pykakasi, pypinyin" 2>/dev/null; then
+        pip3 install --user -q pykakasi pypinyin 2>/dev/null || true
+    fi
+fi
+
 mkdir -p "$BIN_DIR" "$SHARE_DIR" "$CFG_DIR" "$SYS_DIR"
 rm -rf "$SHARE_DIR/cava_overlay"
 cp -r "$REPO_DIR/cava_overlay" "$SHARE_DIR/cava_overlay"

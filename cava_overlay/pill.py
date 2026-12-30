@@ -13,7 +13,15 @@ from .lyrics_models import WordSpan
 from .karaoke import KaraokeRenderer
 from .i18n import tr
 from .settings_ui import SettingsPanel
-from .ui_cairo import draw_pill_surface, pill_ink_colors, rounded_rect
+from .ui_cairo import (
+    compute_seg_drag,
+    draw_pill_surface,
+    ensure_seg_state,
+    get_seg_anim as _get_seg_anim,
+    pill_ink_colors,
+    rounded_rect,
+    step_seg_springs,
+)
 
 
 def _fmt_time(sec: float) -> str:
@@ -60,11 +68,16 @@ class LyricsBar(Gtk.Window):
         self._scroll_y = 0.0
         self._last_step_t = time.monotonic()
         self.now_pos = 0.0
+        self.player_pos = 0.0
         self.line_progress = 0.0
         self.display_progress = 0.0
         self.bg_progress = 0.0
         self.display_bg_progress = 0.0
         self.embers_anim = 0.0
+        self._wait_cycle_idx = 0
+        self._was_waiting = False
+        self._wait_e = 0.0
+        self._wait_bass = 0.0
         self.is_playing = False
         self._last_drawn_pos = -1.0
 
@@ -78,6 +91,7 @@ class LyricsBar(Gtk.Window):
         self.parent_overlay = None
         self._wp_scroll = 0
         self._tab_anim = 0.0
+        self._seg_state: dict[str, dict[str, float | None]] = {}
         self._anim_vals: dict[str, tuple[float, float]] = {}
         self._setting_hitboxes: list = []
         self._lyric_hitboxes: list = []
@@ -91,6 +105,8 @@ class LyricsBar(Gtk.Window):
         self._hold_tid: int | None = None
         self._press_anim = 0.0
         self._pop_impulse = 0.0
+        self._spring_scale = 1.0
+        self._spring_vel = 0.0
         self._gear_rect = None
         self._hover_gear = False
         self._sync_drawer = False
@@ -339,23 +355,18 @@ class LyricsBar(Gtk.Window):
         save_settings(APP_SETTINGS, immediate=False)
         self.mark_dirty()
 
+    def get_seg_anim(self, key: str, target_idx: float) -> tuple[float, float, float]:
+        return _get_seg_anim(self._seg_state, key, target_idx)
+
+    def _clear_seg_drag(self) -> None:
+        for st in self._seg_state.values():
+            st["drag_pos"] = None
+
     def _apply_drag_kind(self, kind: str, x: float) -> None:
-        items = [(rect, payload) for k, rect, payload in self._setting_hitboxes if k == kind]
-        if not items:
-            return
-        chosen = None
-        for rect, payload in items:
-            rx, _ry, rw, _rh = rect
-            if rx <= x <= rx + rw:
-                chosen = payload
-                break
+        chosen = compute_seg_drag(self._setting_hitboxes, self._seg_state, kind, x)
         if chosen is None:
-            if x < items[0][0][0]:
-                chosen = items[0][1]
-            elif x > items[-1][0][0] + items[-1][0][2]:
-                chosen = items[-1][1]
-            else:
-                chosen = min(items, key=lambda it: abs((it[0][0] + it[0][2] * 0.5) - x))[1]
+            return
+        self.mark_dirty()
         if kind == "tab" and chosen != self._settings_tab:
             self._settings_tab = chosen
             self.mark_dirty()
@@ -371,6 +382,10 @@ class LyricsBar(Gtk.Window):
                 APP_SETTINGS["pill_border_mode"] = "auto"
             save_settings(APP_SETTINGS, immediate=True)
             self.mark_dirty()
+        elif kind == "lang" and chosen in ("ru", "en"):
+            APP_SETTINGS["language"] = chosen
+            save_settings(APP_SETTINGS, immediate=True)
+            self.mark_dirty()
 
     def _on_long_press(self) -> bool:
         self._hold_tid = None
@@ -379,6 +394,7 @@ class LyricsBar(Gtk.Window):
         self._hold_fired = True
         self._holding = False
         self._pop_impulse = 1.0
+        self._spring_vel = 2.0
         if not self.expanded or not self.settings_mode:
             self.expanded = True
             self.settings_mode = True
@@ -429,6 +445,7 @@ class LyricsBar(Gtk.Window):
             save_settings(APP_SETTINGS, immediate=True)
         self._drag_slider = None
         self._drag_kind = None
+        self._clear_seg_drag()
         if self._jelly_dragging:
             self._jelly_dragging = False
             self.mark_dirty()
@@ -440,6 +457,7 @@ class LyricsBar(Gtk.Window):
             self._holding = False
             if not self._hold_fired:
                 self._pop_impulse = 0.55
+                self._spring_vel = 1.35
                 self.expanded = not self.expanded
                 if not self.expanded:
                     self.settings_mode = False
@@ -458,6 +476,7 @@ class LyricsBar(Gtk.Window):
                 self._jelly_dragging = False
                 self._drag_slider = None
                 self._drag_kind = None
+                self._clear_seg_drag()
                 self._drag_prog = False
                 self.mark_dirty()
         if self._drag_prog:
@@ -643,7 +662,7 @@ class LyricsBar(Gtk.Window):
                         if kind == "slider":
                             self._drag_slider = payload
                             self._apply_slider_x(payload, ex)
-                        elif kind in ("tab", "wp_mode"):
+                        elif kind in ("tab", "wp_mode", "quick_pill_style", "lang"):
                             self._drag_kind = kind
                             self._apply_drag_kind(kind, ex)
                         elif kind == "wp_nav" and self.parent_overlay is not None:
@@ -756,9 +775,11 @@ class LyricsBar(Gtk.Window):
         track_sync_ms: int = 0,
         auto_sync_ms: int = 0,
         alt_source_count: int = 0,
+        player_pos: float | None = None,
     ) -> None:
         self.is_playing = is_playing
         self.now_pos = now_pos
+        self.player_pos = max(0.0, float(now_pos if player_pos is None else player_pos))
         self.track_duration = max(0.0, float(track_duration or 0.0))
         if (
             track_sync_ms != self.track_sync_ms
@@ -814,6 +835,9 @@ class LyricsBar(Gtk.Window):
             self.source_label = source_label
             self._dirty = True
         self.is_instrumental = visible and not bool(line_text)
+        if self.is_instrumental and (not self._was_waiting or (line_id is not None and line_id != self.cur_line_id)):
+            self._wait_cycle_idx += 1
+        self._was_waiting = self.is_instrumental
         line_changed = (line_text != self.cur_line) or (line_id is not None and line_id != self.cur_line_id)
         if line_changed or cur_bg != self.cur_bg:
             if line_changed:
@@ -888,6 +912,15 @@ class LyricsBar(Gtk.Window):
         else:
             self._pop_impulse = 0.0
 
+        if abs(self._spring_scale - 1.0) > 0.0008 or abs(self._spring_vel) > 0.005:
+            stiff_s, damp_s = 260.0, 15.5
+            self._spring_vel += (-stiff_s * (self._spring_scale - 1.0) - damp_s * self._spring_vel) * dt
+            self._spring_scale += self._spring_vel * dt
+            changed = True
+        else:
+            self._spring_scale = 1.0
+            self._spring_vel = 0.0
+
         target_bg = 1.0 if (self.cur_bg and not self.is_instrumental) else 0.0
         if abs(target_bg - self.bg_anim) > 0.005:
             self.bg_anim += (target_bg - self.bg_anim) * 0.16
@@ -923,12 +956,10 @@ class LyricsBar(Gtk.Window):
             changed = True
 
         tab_map = {"layout": 0.0, "wp": 1.0, "ide": 2.0}
-        target_tab = tab_map.get(self._settings_tab, 0.0)
-        if abs(target_tab - self._tab_anim) > 0.004:
-            self._tab_anim += (target_tab - self._tab_anim) * 0.18
+        tab_st = ensure_seg_state(self._seg_state, "tab", tab_map.get(self._settings_tab, 0.0))
+        if step_seg_springs(self._seg_state, self._drag_kind, dt):
             changed = True
-        else:
-            self._tab_anim = target_tab
+        self._tab_anim = float(tab_st["pos"] or 0.0)
 
         if self.settings_anim > 0.01 or self.expand_anim > 0.01:
             for k, v in list(self._anim_vals.items()):
@@ -1006,9 +1037,14 @@ class LyricsBar(Gtk.Window):
             elif abs(self.energy - self._last_energy) > 0.015:
                 self._last_energy = self.energy
                 changed = True
+            elif self.embers_anim > 0.01 and not self.expanded and not self.settings_mode:
+                changed = True
             elif self.is_instrumental and APP_SETTINGS.get("show_embers", True):
                 changed = True
-        elif self.bar_open > 0.004 and str(APP_SETTINGS.get("pill_style", "glass")) == "neon":
+        elif self.bar_open > 0.004 and (
+            str(APP_SETTINGS.get("pill_style", "glass")) == "neon"
+            or (self.embers_anim > 0.01 and not self.expanded and not self.settings_mode)
+        ):
             changed = True
         elif self.expanded and not self.settings_mode and (self.lyrics_loading or self.lyrics_missing) and not self.cur_line:
             changed = True
@@ -1026,32 +1062,341 @@ class LyricsBar(Gtk.Window):
         self._anim_vals[akey] = (cur, target)
         return cur
 
-    def draw_embers(self, cr, cx: float, cy: float, alpha: float) -> None:
+    def _resolved_wait_style(self) -> str:
+        raw = str(APP_SETTINGS.get("pill_wait_style", "auto") or "auto").strip().lower()
+        if raw == "pulse":
+            return "dots"
+        if raw in ("dots", "wave", "bars", "orb"):
+            return raw
+        return ("dots", "wave", "bars", "orb")[self._wait_cycle_idx % 4]
+
+    def _resolved_wait_morph(self) -> str:
+        raw = str(APP_SETTINGS.get("pill_wait_morph", "auto") or "auto").strip().lower()
+        if raw in ("breath", "liquid", "beat", "steady"):
+            return raw
+        return ("breath", "liquid", "beat")[self._wait_cycle_idx % 3]
+
+    def _wait_approach_ramp(self, p: float) -> float:
+        p = max(0.0, min(1.0, p))
+        next_t = self._line_times[2] if len(getattr(self, "_line_times", [])) > 2 else None
+        p_ramp = max(0.0, min(1.0, (p - 0.72) / 0.28))
+        if next_t is None:
+            return p_ramp
+        rem_s = max(0.0, float(next_t) - float(self.now_pos))
+        if rem_s <= 3.2 and p >= 0.25:
+            t_ramp = (3.2 - rem_s) / 3.2
+            return max(t_ramp, p_ramp if rem_s <= 4.5 else 0.0)
+        if rem_s <= 4.5:
+            return p_ramp
+        return max(0.0, (p - 0.85) / 0.15) * 0.35
+
+    def waiting_shape_deltas(self, now_t: float, wait_k: float) -> tuple[float, float, float, float, float]:
+        """Return (bw_add, bh_add, r_morph, breath_wave, wait_tilt) for the active waiting morph mode."""
+        if wait_k <= 0.01:
+            return 0.0, 0.0, 0.0, 0.0, 0.0
+        morph_mode = self._resolved_wait_morph()
+        if morph_mode == "steady":
+            return 0.0, 0.0, 0.0, 0.25, 0.0
+        p = max(0.0, min(0.999, self.display_progress))
+        lead_ramp = self._wait_approach_ramp(p) if self.is_playing else 0.0
+        ready_w = 10.0 * (lead_ramp ** 1.25) * wait_k
+        ready_h = 2.0 * lead_ramp * wait_k
+        wobble_damp = 1.0 - 0.45 * lead_ramp
+        b1 = math.sin(now_t * 1.45)
+        b2 = math.sin(now_t * 0.88 + 0.8)
+        raw_e = min(1.0, self.energy * 1.5) if self.is_playing else 0.0
+        raw_b = min(1.0, (self.mini_bars[0] if self.mini_bars else 0.0) * 1.4) if self.is_playing else 0.0
+        we = float(getattr(self, "_wait_e", raw_e))
+        wb = float(getattr(self, "_wait_bass", raw_b))
+        we += (raw_e - we) * 0.22
+        wb += (raw_b - wb) * 0.26
+        self._wait_e = we
+        self._wait_bass = wb
+
+        if morph_mode == "liquid":
+            bw_add = max(-10.0, min(22.0, (12.0 * b1 + 4.0 * b2 + 4.5 * we) * wait_k * wobble_damp + ready_w))
+            bh_add = max(-3.5, min(7.0, (-3.2 * b1 + 3.6 * b2 + 2.0 * we) * wait_k * wobble_damp + ready_h))
+            r_morph = max(-2.5, min(4.5, (4.2 * (-b1) + 1.8 * b2) * wait_k * wobble_damp))
+            wait_tilt = 0.018 * math.sin(now_t * 1.05) * wait_k * wobble_damp
+            return bw_add, bh_add, r_morph, max(0.5 + 0.5 * b1, lead_ramp * 0.85), wait_tilt
+        if morph_mode == "beat":
+            hit = min(1.0, max(0.0, wb * 0.72 + we * 0.58) ** 0.88)
+            bw_add = max(-6.0, min(20.0, (14.0 * hit + 2.5 * b1) * wait_k * wobble_damp + ready_w))
+            bh_add = max(-2.5, min(6.5, (5.5 * hit - 1.2 * b1) * wait_k * wobble_damp + ready_h))
+            r_morph = min(4.0, (3.8 * hit) * wait_k)
+            return bw_add, bh_add, r_morph, max(hit, lead_ramp * 0.9, 0.25 * (0.5 + 0.5 * b1)), 0.0
+        bw_add = max(-8.0, min(16.0, (8.5 * b1 + 2.8 * b2 + 3.2 * we) * wait_k * wobble_damp + ready_w))
+        bh_add = max(-3.0, min(5.5, (-2.2 * b1 + 2.0 * b2 + 1.8 * we) * wait_k * wobble_damp + ready_h))
+        r_morph = max(-2.0, min(3.5, (2.8 * (-b1) + 1.2 * b2) * wait_k * wobble_damp))
+        return bw_add, bh_add, r_morph, max(0.5 + 0.5 * b1, lead_ramp * 0.85), 0.0
+
+    @staticmethod
+    def _soft_ember_rgb(col: tuple[float, float, float], pastel: float = 0.24) -> tuple[float, float, float]:
+        mx = max(col[0], col[1], col[2], 0.001)
+        lift = max(1.0, 0.78 / mx) if mx < 0.78 else 1.0
+        r = min(1.0, col[0] * lift)
+        g = min(1.0, col[1] * lift)
+        b = min(1.0, col[2] * lift)
+        return (
+            r + (0.96 - r) * pastel,
+            g + (0.96 - g) * pastel,
+            b + (0.98 - b) * pastel,
+        )
+
+    @staticmethod
+    def _draw_ember_spark(cr, sx: float, sy: float, scol: tuple[float, float, float], spark_r: float, lead_ramp: float, alpha: float) -> None:
+        cr_s = min(1.0, scol[0] + (0.98 - scol[0]) * 0.42)
+        cg_s = min(1.0, scol[1] + (0.98 - scol[1]) * 0.42)
+        cb_s = min(1.0, scol[2] + (0.99 - scol[2]) * 0.42)
+        halo_r = spark_r * (3.6 + 0.7 * lead_ramp)
+        sg = cairo.RadialGradient(sx, sy, 0.0, sx, sy, halo_r)
+        sg.add_color_stop_rgba(0.0, cr_s, cg_s, cb_s, min(1.0, (0.86 + 0.12 * lead_ramp) * alpha))
+        sg.add_color_stop_rgba(0.28, cr_s, cg_s, cb_s, (0.64 + 0.16 * lead_ramp) * alpha)
+        sg.add_color_stop_rgba(0.56, scol[0], scol[1], scol[2], (0.30 + 0.12 * lead_ramp) * alpha)
+        sg.add_color_stop_rgba(1.0, scol[0], scol[1], scol[2], 0.0)
+        cr.set_source(sg)
+        cr.arc(sx, sy, halo_r, 0.0, 2.0 * math.pi)
+        cr.fill()
+
+    def draw_embers(self, cr, cx: float, cy: float, alpha: float, dot_spread: float = 18.0) -> None:
         if alpha <= 0.01:
             return
         t = time.monotonic()
-        p = max(0.0, min(0.99, self.display_progress))
-        e_spd = max(0.5, float(APP_SETTINGS.get("embers_speed", 2.5)))
-        for idx, offset_x in enumerate((-18.0, 0.0, 18.0)):
-            seg_start = idx / 3.0
-            seg_end = (idx + 1) / 3.0
-            raw_lit = max(0.0, min(1.0, (p - seg_start) / (seg_end - seg_start)))
-            lit = raw_lit * raw_lit * (3.0 - 2.0 * raw_lit)
-            settle = 1.0 - lit
-            wave = math.sin(t * e_spd - idx * 0.85)
-            dy = -2.2 * wave * settle
-            rad = 4.0 + 0.9 * lit + 0.35 * (0.5 + 0.5 * wave) * settle
-            dot_alpha = (0.34 + 0.62 * lit + 0.12 * (0.5 + 0.5 * wave) * settle) * alpha
-            if lit > 0.05:
-                glow = cairo.RadialGradient(cx + offset_x, cy + dy, rad * 0.4, cx + offset_x, cy + dy, rad * 2.2)
-                glow.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.34 * lit * alpha)
-                glow.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0)
-                cr.set_source(glow)
-                cr.arc(cx + offset_x, cy + dy, rad * 2.2, 0, 2.0 * math.pi)
+        p = max(0.0, min(0.999, self.display_progress))
+        e_spd = max(0.6, float(APP_SETTINGS.get("embers_speed", 2.5)))
+        w_style = self._resolved_wait_style()
+
+        raw_stops = (self.stops + [self.accent_rgb] * 3)[:3]
+        s0, s1, s2 = (self._soft_ember_rgb(tuple(c), 0.22) for c in raw_stops)
+        lead_ramp = self._wait_approach_ramp(p) if self.is_playing else 0.0
+        half_w = max(34.0, min(48.0, dot_spread * 2.22))
+        bands = [self.mini_bars[i] if i < len(self.mini_bars) else 0.0 for i in range(5)]
+        e_live = min(1.0, self.energy * 1.45) if self.is_playing else 0.0
+        bass = min(1.0, bands[0] * 1.35) if self.is_playing else 0.0
+
+        def _col_at(u: float) -> tuple[float, float, float]:
+            if u <= 0.5:
+                f = u * 2.0
+                a, b = s0, s1
+            else:
+                f = (u - 0.5) * 2.0
+                a, b = s1, s2
+            return (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f)
+
+        if w_style == "bars":
+            n_bars = 9
+            bar_w = 4.2
+            gap = 4.4
+            tot_w = n_bars * bar_w + (n_bars - 1) * gap
+            bx0 = cx - tot_w * 0.5
+            mid_i = (n_bars - 1) * 0.5
+            prog_pos = p * (n_bars - 1)
+            draw_rr = self.settings_panel.draw_rounded_rect
+            for i in range(n_bars):
+                u = i / (n_bars - 1)
+                dist = abs(i - mid_i) / mid_i
+                falloff = 1.0 - dist * 0.34
+                b_idx = min(4, int(dist * 4.5))
+                b_val = bands[b_idx] if self.is_playing else 0.0
+                shimmer = 0.5 + 0.5 * math.sin(t * (e_spd * 1.4) - i * 0.72)
+                is_passed = i <= prog_pos + 0.08
+                is_frontier = abs(i - prog_pos) <= 0.62
+                lit = 1.0 if is_passed else (0.55 if is_frontier else 0.0)
+                if is_passed or is_frontier:
+                    bh = (
+                        max(6.5, min(22.0, (7.5 + 13.5 * b_val + 3.8 * shimmer + 3.2 * lead_ramp) * falloff))
+                        if self.is_playing
+                        else (6.0 + 3.0 * shimmer * falloff)
+                    )
+                else:
+                    bh = max(4.2, min(8.2, (4.4 + 2.4 * b_val + 1.4 * shimmer) * falloff))
+                col = _col_at(u)
+                bx = bx0 + i * (bar_w + gap)
+                by = cy - bh * 0.5
+                if is_passed or is_frontier or (i == n_bars - 1 and lead_ramp > 0.08):
+                    halo_a = (0.20 + 0.16 * b_val + (0.22 * lead_ramp if i == n_bars - 1 else 0.0)) * alpha
+                    cr.set_source_rgba(col[0], col[1], col[2], halo_a)
+                    draw_rr(cr, bx - 1.8, by - 1.8, bar_w + 3.6, bh + 3.6, (bar_w + 3.6) * 0.5)
+                    cr.fill()
+                if lit > 0.0:
+                    fill_col = self._soft_ember_rgb(col, 0.28 if is_frontier else 0.14)
+                    cr.set_source_rgba(
+                        fill_col[0],
+                        fill_col[1],
+                        fill_col[2],
+                        min(1.0, (0.72 + 0.20 * lit) * alpha),
+                    )
+                else:
+                    end_boost = (0.26 * lead_ramp) if i == n_bars - 1 else 0.0
+                    cr.set_source_rgba(col[0], col[1], col[2], (0.22 + end_boost) * alpha)
+                draw_rr(cr, bx, by, bar_w, bh, bar_w * 0.5)
                 cr.fill()
-            cr.set_source_rgba(0.96, 0.97, 0.99, min(1.0, dot_alpha))
-            cr.arc(cx + offset_x, cy + dy, rad, 0, 2.0 * math.pi)
+            fx = bx0 + prog_pos * (bar_w + gap) + bar_w * 0.5
+            self._draw_ember_spark(cr, fx, cy, _col_at(p), 2.1 + 0.6 * bass + 0.7 * lead_ramp, lead_ramp, alpha * 0.72)
+            return
+
+        if w_style == "orb":
+            # Tilted progress orbital ring: soft pastel arc fills 0 -> 360 deg toward 12 o'clock beacon
+            rx = max(23.0, min(32.0, half_w * 0.68 + 2.5 * bass))
+            ry = 10.2 + 1.8 * e_live
+            start_ang = -math.pi * 0.5
+            sweep = max(0.03, p) * 2.0 * math.pi
+            head_ang = start_ang + sweep
+            cr.save()
+            cr.translate(cx, cy)
+            cr.rotate(-0.12 + 0.05 * math.sin(t * e_spd * 0.65))
+
+            cr.save()
+            cr.scale(1.0, ry / rx)
+            cr.set_source_rgba(s1[0], s1[1], s1[2], 0.24 * alpha)
+            cr.set_line_width(1.6)
+            cr.arc(0.0, 0.0, rx, 0.0, 2.0 * math.pi)
+            cr.stroke()
+
+            c_head = _col_at(p)
+            arc_g = cairo.LinearGradient(-rx, 0.0, rx, 0.0)
+            arc_g.add_color_stop_rgba(0.0, s0[0], s0[1], s0[2], 0.88 * alpha)
+            arc_g.add_color_stop_rgba(0.5, s1[0], s1[1], s1[2], 0.92 * alpha)
+            arc_g.add_color_stop_rgba(1.0, c_head[0], c_head[1], c_head[2], 0.95 * alpha)
+            cr.set_source_rgba(c_head[0], c_head[1], c_head[2], (0.24 + 0.22 * lead_ramp) * alpha)
+            cr.set_line_width(5.0)
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+            cr.arc(0.0, 0.0, rx, start_ang, head_ang)
+            cr.stroke_preserve()
+            cr.set_source(arc_g)
+            cr.set_line_width(2.3 + 0.5 * lead_ramp)
+            cr.stroke()
+            cr.restore()
+
+            # 12 o'clock arrival gate marker (soft pastel tint)
+            gate_x, gate_y = math.cos(start_ang) * rx, math.sin(start_ang) * ry
+            self._draw_ember_spark(cr, gate_x, gate_y, s2, 1.8 + 1.0 * lead_ramp, lead_ramp, (0.42 + 0.54 * lead_ramp) * alpha)
+
+            hx, hy = math.cos(head_ang) * rx, math.sin(head_ang) * ry
+            self._draw_ember_spark(cr, hx, hy, c_head, 2.8 + 0.8 * bass + 0.9 * lead_ramp, lead_ramp, alpha)
+
+            # Soft ambient aurora mist in the center (no stark dot competing with orbital spark)
+            core_r = 9.0 + 4.0 * e_live + 3.0 * lead_ramp + 0.8 * math.sin(t * e_spd * 1.8)
+            core_g = cairo.RadialGradient(0.0, 0.0, 0.0, 0.0, 0.0, core_r)
+            core_g.add_color_stop_rgba(0.0, c_head[0], c_head[1], c_head[2], (0.34 + 0.22 * e_live + 0.22 * lead_ramp) * alpha)
+            core_g.add_color_stop_rgba(0.55, s1[0], s1[1], s1[2], (0.14 + 0.10 * e_live) * alpha)
+            core_g.add_color_stop_rgba(1.0, s1[0], s1[1], s1[2], 0.0)
+            cr.set_source(core_g)
+            cr.arc(0.0, 0.0, core_r, 0.0, 2.0 * math.pi)
             cr.fill()
+            cr.restore()
+            return
+
+        if w_style == "dots":
+            # Classic 3 Apple-style sequential countdown dots in soft pastel theme glow
+            spread = max(14.5, min(21.5, dot_spread))
+            for idx, mult in enumerate((-1.0, 0.0, 1.0)):
+                seg_start = idx / 3.0
+                seg_end = (idx + 1) / 3.0
+                raw_lit = max(0.0, min(1.0, (p - seg_start) / (seg_end - seg_start)))
+                lit = raw_lit * raw_lit * (3.0 - 2.0 * raw_lit)
+                settle = 1.0 - lit
+                wave = math.sin(t * e_spd - idx * 0.85)
+                dy = -2.2 * wave * settle
+                dx = cx + mult * spread
+                col = _col_at(idx * 0.5)
+                rad = 4.1 + 1.0 * lit + 0.35 * (0.5 + 0.5 * wave) * settle + (0.65 * lead_ramp if idx == 2 else 0.0)
+                if lit > 0.05 or (idx == 2 and lead_ramp > 0.05):
+                    halo_k = max(lit, 0.6 * lead_ramp if idx == 2 else 0.0)
+                    glow = cairo.RadialGradient(dx, cy + dy, 0.0, dx, cy + dy, rad * (2.6 + 0.5 * lead_ramp))
+                    gcol = self._soft_ember_rgb(col, 0.34)
+                    glow.add_color_stop_rgba(0.0, gcol[0], gcol[1], gcol[2], (0.42 * halo_k) * alpha)
+                    glow.add_color_stop_rgba(0.55, col[0], col[1], col[2], (0.20 * halo_k) * alpha)
+                    glow.add_color_stop_rgba(1.0, col[0], col[1], col[2], 0.0)
+                    cr.set_source(glow)
+                    cr.arc(dx, cy + dy, rad * (2.6 + 0.5 * lead_ramp), 0.0, 2.0 * math.pi)
+                    cr.fill()
+                dot_col = self._soft_ember_rgb(col, 0.30 * lit)
+                dot_alpha = (0.28 + 0.64 * lit + 0.10 * (0.5 + 0.5 * wave) * settle) * alpha
+                cr.set_source_rgba(dot_col[0], dot_col[1], dot_col[2], min(1.0, dot_alpha))
+                cr.arc(dx, cy + dy, rad, 0.0, 2.0 * math.pi)
+                cr.fill()
+            return
+
+        # Default "wave": muted pastel future track + soft luminous filled waveform + finish beacon
+        n_pts = 28
+
+        def _wave_y(u: float, phase: float, amp_scale: float, freq: float) -> float:
+            env = math.sin(u * math.pi) ** 1.20
+            b_idx = min(4, int(u * 4.99))
+            b_val = bands[b_idx]
+            amp = (2.6 + 6.8 * e_live + 4.8 * b_val + 2.4 * lead_ramp) * amp_scale
+            if not self.is_playing:
+                amp = 2.0 * amp_scale
+            return cy + math.sin(u * freq * math.pi + phase) * math.cos(u * 2.2 * math.pi - phase * 0.45) * amp * env
+
+        def _trace_wave(pts: list[tuple[float, float]]) -> None:
+            cr.new_path()
+            cr.move_to(pts[0][0], pts[0][1])
+            cur_x, cur_y = pts[0]
+            for i in range(1, len(pts) - 1):
+                qx, qy = pts[i]
+                mx = (qx + pts[i + 1][0]) * 0.5
+                my = (qy + pts[i + 1][1]) * 0.5
+                cr.curve_to(
+                    cur_x + (qx - cur_x) * (2.0 / 3.0),
+                    cur_y + (qy - cur_y) * (2.0 / 3.0),
+                    mx + (qx - mx) * (2.0 / 3.0),
+                    my + (qy - my) * (2.0 / 3.0),
+                    mx,
+                    my,
+                )
+                cur_x, cur_y = mx, my
+            cr.line_to(pts[-1][0], pts[-1][1])
+
+        sx = cx - half_w + p * (half_w * 2.0)
+        end_x = cx + half_w
+        c_p = _col_at(p)
+        c_core = self._soft_ember_rgb(c_p, 0.42)
+        layers = (
+            (-t * e_spd * 1.15 + 1.4, 0.72, 3.2, 0.50, 3.6),
+            (t * e_spd * 1.65, 1.00, 4.2, 0.96, 2.2),
+        )
+        for phase, amp_sc, freq, base_op, core_lw in layers:
+            pts = [
+                (cx - half_w + (i / (n_pts - 1)) * (half_w * 2.0), _wave_y(i / (n_pts - 1), phase, amp_sc, freq))
+                for i in range(n_pts)
+            ]
+
+            cr.save()
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+            cr.set_line_join(cairo.LINE_JOIN_ROUND)
+            _trace_wave(pts)
+            cr.set_source_rgba(s1[0], s1[1], s1[2], 0.22 * base_op * alpha)
+            cr.set_line_width(max(1.2, core_lw * 0.7))
+            cr.stroke()
+
+            cr.rectangle(cx - half_w - 6.0, cy - 22.0, max(2.0, sx - (cx - half_w) + 6.0), 44.0)
+            cr.clip()
+            wgrad = cairo.LinearGradient(cx - half_w, cy, end_x, cy)
+            wgrad.add_color_stop_rgba(0.0, s0[0], s0[1], s0[2], base_op * alpha)
+            wgrad.add_color_stop_rgba(0.5, s1[0], s1[1], s1[2], base_op * alpha)
+            wgrad.add_color_stop_rgba(1.0, s2[0], s2[1], s2[2], base_op * alpha)
+
+            _trace_wave(pts)
+            cr.set_source_rgba(s1[0], s1[1], s1[2], 0.24 * base_op * alpha)
+            cr.set_line_width(core_lw * 3.2)
+            cr.stroke_preserve()
+            cr.set_source(wgrad)
+            cr.set_line_width(core_lw)
+            cr.stroke_preserve()
+            if amp_sc > 0.9:
+                cr.set_source_rgba(c_core[0], c_core[1], c_core[2], (0.38 + 0.28 * e_live + 0.20 * lead_ramp) * alpha)
+                cr.set_line_width(1.1)
+                cr.stroke()
+            else:
+                cr.new_path()
+            cr.restore()
+
+        self._draw_ember_spark(cr, end_x, cy, s2, 1.8 + 1.0 * lead_ramp, lead_ramp, (0.44 + 0.52 * lead_ramp) * alpha)
+
+        sy = _wave_y(p, t * e_spd * 1.65, 1.00, 4.2)
+        self._draw_ember_spark(cr, sx, sy, c_p, 2.7 + 1.0 * e_live + 1.1 * lead_ramp, lead_ramp, alpha)
 
     def draw_idle_spinner(self, cr, cx: float, cy: float, alpha: float, fg_rgb) -> None:
         if alpha <= 0.01:
@@ -1133,7 +1478,7 @@ class LyricsBar(Gtk.Window):
         cr.stroke()
 
         if self.track_duration > 1.0 and pill_w >= 260.0:
-            cur_s = _fmt_time(min(self.track_duration, max(0.0, self.now_pos)))
+            cur_s = _fmt_time(min(self.track_duration, max(0.0, self.player_pos)))
             tot_s = _fmt_time(self.track_duration)
             self.renderer.draw_sub_text(
                 cr, cur_s, pill_x + 20.0, ctrl_y, 54.0, 0.56 * a, self.meta_font_desc, fg_rgb, Pango.Alignment.LEFT
@@ -1496,7 +1841,7 @@ class LyricsBar(Gtk.Window):
             return
         r_c, g_c, b_c = self.accent_rgb
         s0, s1, s2 = (self.stops + [self.accent_rgb] * 3)[:3]
-        prog_t = max(0.0, min(1.0, self.now_pos / self.track_duration))
+        prog_t = max(0.0, min(1.0, self.player_pos / self.track_duration))
         self._prog_rect = (pill_x + 4.0, pill_y + pill_h - 14.0, pill_w - 8.0, 14.0)
         hov_p = self._prog_hover_anim
         cr.save()
@@ -1568,7 +1913,7 @@ class LyricsBar(Gtk.Window):
         elif exp > 0.05:
             target_pw = min(w - 32, max_pw, 560.0)
         elif self.is_instrumental or not self.cur_line:
-            target_pw = 96.0 + (78.0 * hud_a)
+            target_pw = 126.0 + (78.0 * hud_a)
         else:
             tw = self.renderer.measure_text(cr, self.cur_line, self.font_desc, max_tw)
             if self.cur_bg:
@@ -1586,19 +1931,26 @@ class LyricsBar(Gtk.Window):
 
         open_p = ease_in_out_cubic(self.bar_open)
         press_p = ease_in_out_cubic(self._press_anim)
-        bounce = math.sin(self._pop_impulse * math.pi * 1.6) * self._pop_impulse * 0.055 if self._pop_impulse > 0.005 else 0.0
-        pill_w = self.cur_pill_w * (1.0 + 0.045 * press_p + bounce)
-        compact_h = 36.0 + 16.0 * self.bg_anim
+        spring_sc = self._spring_scale
+        wait_breath = self.embers_anim * (1.0 - min(1.0, exp / 0.25)) * open_p * (1.0 - self.settings_anim)
+        bw_add, bh_add, r_morph, breath_wave, wait_tilt = self.waiting_shape_deltas(now_hud, wait_breath)
+        # iPhone Dynamic Island hold: gentle inward compression while holding, then spring overshoot
+        hold_sx = (1.0 - 0.040 * press_p) * spring_sc
+        hold_sy = (1.0 - 0.026 * press_p) * (1.0 + (spring_sc - 1.0) * 0.88)
+        pill_w = self.cur_pill_w * hold_sx + bw_add
+        base_fsz = float(int(APP_SETTINGS.get("font_size") or 0) or 11.5)
+        font_h_pad = max(0.0, base_fsz - 11.0) * (1.2 + 0.8 * self.bg_anim) * (1.0 - self.embers_anim)
+        compact_h = 36.0 + 18.0 * self.bg_anim + font_h_pad
         target_ph = 278.0 + 50.0 * ease_in_out_cubic(self.settings_anim)
-        pill_h = (compact_h + (target_ph - compact_h) * exp) * (1.0 - 0.04 * press_p + bounce * 0.85)
-        pill_r = p_rad_cfg + 4.0 * exp + 2.0 * press_p
+        pill_h = (compact_h + (target_ph - compact_h) * exp) * hold_sy + bh_add
+        pill_r = max(10.0, min(pill_h * 0.5, p_rad_cfg + 4.0 * exp + 3.0 * press_p + r_morph))
         pill_x = (w - pill_w) * 0.5
         y_off = float(APP_SETTINGS.get("pill_y_offset", 6))
         if self._bottom_anchor:
-            pill_y = win_h - 12.0 - pill_h + 46.0 * (1.0 - open_p) - 1.5 * press_p
+            pill_y = win_h - 12.0 - pill_h + 46.0 * (1.0 - open_p) - 1.5 * press_p + 0.25 * bh_add
             win_sy = float(self.mon_h - self._margin_bottom - win_h)
         else:
-            pill_y = -46.0 + (46.0 + y_off) * open_p + 1.5 * press_p
+            pill_y = -46.0 + (46.0 + y_off) * open_p + 1.5 * press_p - 0.20 * bh_add
             win_sy = self._win_screen_y
         alpha = open_p
 
@@ -1613,13 +1965,13 @@ class LyricsBar(Gtk.Window):
 
         cr.save()
         jx, jy = self._jelly_x, self._jelly_y
-        if abs(jx) > 0.05 or abs(jy) > 0.05:
+        if abs(jx) > 0.05 or abs(jy) > 0.05 or abs(wait_tilt) > 0.0005:
             pcx_j = pill_x + pill_w * 0.5
             pcy_j = pill_y + pill_h * 0.5
             sx_j = 1.0 + abs(jx) * 0.0028 - abs(jy) * 0.0018
             sy_j = 1.0 + abs(jy) * 0.0028 - abs(jx) * 0.0018
             cr.translate(pcx_j + jx, pcy_j + jy)
-            cr.rotate(jx * 0.0012)
+            cr.rotate(jx * 0.0012 + wait_tilt)
             cr.scale(sx_j, sy_j)
             cr.translate(-pcx_j, -pcy_j)
         if abs(sc_p - 1.0) > 0.002:
@@ -1642,7 +1994,7 @@ class LyricsBar(Gtk.Window):
             self.accent_rgb,
             alpha,
             exp=exp,
-            energy=self.energy,
+            energy=max(self.energy, (0.04 + 0.14 * breath_wave) * wait_breath),
             press_p=press_p,
             pop_impulse=self._pop_impulse,
             settings_anim=self.settings_anim,
@@ -1676,7 +2028,8 @@ class LyricsBar(Gtk.Window):
         wave_pad = 14.0 if has_wave else 0.0
         hud_shift = 34.0 * hud_a * (1.0 - exp)
         cx = w * 0.5 + wave_pad * 0.5 - hud_shift
-        cy = pill_y + 18.0 + 8.0 * self.bg_anim * (1.0 - exp) + 92.0 * exp
+        cy_compact = pill_y + pill_h * 0.5
+        cy = cy_compact + (pill_y + 110.0 - cy_compact) * exp
         cur_max_tw = max(120.0, target_pw - (56.0 if has_wave else 48.0) - (72.0 * hud_a * (1.0 - exp)))
         text_vis = 1.0 - self.embers_anim
 
@@ -1718,7 +2071,8 @@ class LyricsBar(Gtk.Window):
             if exp > 0.12 and (self.lyrics_loading or self.lyrics_missing) and not self.cur_line:
                 self.draw_idle_spinner(cr, cx, cy, self.embers_anim * lyr_vis * alpha * exp, fg_rgb)
             elif APP_SETTINGS.get("show_embers", True):
-                self.draw_embers(cr, cx, cy, self.embers_anim * lyr_vis * alpha)
+                dot_sp = max(14.5, min(21.5, 18.0 + bw_add * 0.22))
+                self.draw_embers(cr, cx, cy, self.embers_anim * lyr_vis * alpha, dot_spread=dot_sp)
 
         text_vis = (1.0 - self.embers_anim) * lyr_vis
         use_line_only = not (self.cur_is_word or APP_SETTINGS.get("word_fallback_sweep", False))
@@ -1747,7 +2101,7 @@ class LyricsBar(Gtk.Window):
                         fg_rgb=custom_fg_arg,
                     )
             else:
-                base_cy = cy - 8.5 * self.bg_anim
+                base_cy = cy - 9.0 * self.bg_anim
                 line_y = base_cy + self._scroll_y
                 self.renderer.draw_karaoke_line(
                     cr, self.cur_line, cx, line_y, cur_max_tw, lp * text_vis * alpha,
@@ -1756,7 +2110,7 @@ class LyricsBar(Gtk.Window):
                 )
                 if self.cur_bg and self.bg_anim > 0.02:
                     self.renderer.draw_karaoke_line(
-                        cr, self.cur_bg, cx, line_y + 17.0, cur_max_tw, 0.74 * lp * self.bg_anim * text_vis * alpha,
+                        cr, self.cur_bg, cx, line_y + 16.5, cur_max_tw, 0.74 * lp * self.bg_anim * text_vis * alpha,
                         self.now_pos, self.cur_bg_words, self.display_bg_progress, self.accent_rgb,
                         self.bg_font_desc, scale=0.95, allow_lift=False, line_only=use_line_only, dark_text=use_dark_ink,
                         fg_rgb=custom_fg_arg,

@@ -7,6 +7,7 @@ import math
 
 from .config import APP_SETTINGS, log
 from .lyrics_models import LyricLine, LyricsResult, WordSpan
+from .romanize import get_line_romanization
 
 
 @dataclass(slots=True)
@@ -114,7 +115,7 @@ class LyricsSyncEngine:
         max_shift: float,
         step_s: float,
     ) -> float | None:
-        if len(self._vocal_bins) < 90:
+        if len(self._vocal_bins) < 60:
             return None
         bin_items = sorted(self._vocal_bins.items())
         # Use up to most recent 1500 bins (~75s) so correlation adapts cleanly if user seeked
@@ -223,7 +224,7 @@ class LyricsSyncEngine:
             self.auto_sync_offset = 0.0
             return
 
-        max_abs = 2.40
+        max_abs = 4.50
         step_s = 0.05
 
         vocal_e = max(0.0, (sum(audio_values[18:46]) / 28.0) - 0.35 * (sum(audio_values[0:8]) / 8.0))
@@ -236,7 +237,7 @@ class LyricsSyncEngine:
             self._vocal_bins.pop(oldest, None)
 
         lines = lyrics_result.lines
-        search_span = min(1.4, max_abs)
+        search_span = min(2.2, max_abs)
         n_c = int(round((search_span * 2.0) / 0.025)) + 1
         idx_hi = bisect_right(lyrics_times, raw_pos - (search_span * 0.6 + 0.25)) - 1
         if 0 <= idx_hi < len(lines) and idx_hi not in self._onset_used:
@@ -285,7 +286,7 @@ class LyricsSyncEngine:
                                         agree,
                                     )
 
-        if raw_pos - self._last_xcorr_pos >= 1.4:
+        if raw_pos - self._last_xcorr_pos >= 1.1:
             self._last_xcorr_pos = raw_pos
             xc = self._run_xcorr_sync(lyrics_result, max_shift=max_abs, step_s=step_s)
             if xc is not None:
@@ -402,12 +403,20 @@ class LyricsSyncEngine:
             self._last_synth_pos = now_pos
             now_pos_render = now_pos
 
+        rom_mode = str(APP_SETTINGS.get("pill_romanize", "off") or "off")
+
+        def _disp_txt(line: LyricLine) -> str:
+            if rom_mode == "replace":
+                r_txt, _ = get_line_romanization(line)
+                return r_txt or line.text
+            return line.text
+
         def next_nonempty(start_i: int) -> tuple[list[str], list[float | None]]:
             out: list[str] = []
             ts: list[float | None] = []
             for j in range(start_i, len(lines)):
                 if lines[j].text:
-                    out.append(lines[j].text)
+                    out.append(_disp_txt(lines[j]))
                     ts.append(lines[j].start)
                     if len(out) == 3:
                         break
@@ -421,7 +430,7 @@ class LyricsSyncEngine:
             ts: list[float | None] = []
             for j in range(end_i, -1, -1):
                 if lines[j].text:
-                    out.append(lines[j].text)
+                    out.append(_disp_txt(lines[j]))
                     ts.append(lines[j].start)
                     if len(out) == 2:
                         break
@@ -437,23 +446,22 @@ class LyricsSyncEngine:
             first_t = lyrics_times[0]
             progress = max(0.0, min(1.0, now_pos / max(0.5, first_t)))
             self.cur_lyric_key = ("intro", 0)
-            return (
-                LyricFrameState(
-                    visible=bool(upcoming[0]),
-                    now_pos=now_pos,
-                    line_text="",
-                    line_words=[],
-                    progress=progress,
-                    prevs=["", ""],
-                    upcoming=upcoming,
-                    bg_text="",
-                    bg_words=[],
-                    bg_progress=0.0,
-                    lyric_key=self.cur_lyric_key,
-                    line_times=list(self.cur_line_times),
-                ),
-                paused_at,
+            snap = LyricFrameState(
+                visible=bool(upcoming[0]),
+                now_pos=now_pos,
+                line_text="",
+                line_words=[],
+                progress=progress,
+                prevs=["", ""],
+                upcoming=upcoming,
+                bg_text="",
+                bg_words=[],
+                bg_progress=0.0,
+                lyric_key=self.cur_lyric_key,
+                line_times=list(self.cur_line_times),
             )
+            self._last_lyric_snap = snap if snap.visible else None
+            return snap, paused_at
 
         ln = lines[idx]
         start_t = ln.start
@@ -466,75 +474,90 @@ class LyricsSyncEngine:
                 held_idx = next((j for j in range(idx - 1, -1, -1) if lines[j].text), idx - 1)
                 held_prevs, held_prevs_ts = prev_nonempty(held_idx - 1)
                 self.cur_line_times = held_prevs_ts + upcoming_ts
-                return (
-                    LyricFrameState(
-                        visible=True,
-                        now_pos=now_pos,
-                        line_text=prevs[1],
-                        line_words=lines[held_idx].words,
-                        progress=1.0,
-                        prevs=held_prevs,
-                        upcoming=upcoming,
-                        bg_text="",
-                        bg_words=[],
-                        bg_progress=0.0,
-                        lyric_key=self.cur_lyric_key,
-                        line_times=list(self.cur_line_times),
-                    ),
-                    paused_at,
+                held_ln = lines[held_idx]
+                held_words = held_ln.words
+                held_bg = ""
+                held_bg_w: list[WordSpan] = []
+                if rom_mode == "replace":
+                    r_t, r_w = get_line_romanization(held_ln)
+                    if r_t and r_w:
+                        held_words = r_w
+                elif rom_mode == "sub":
+                    r_t, r_w = get_line_romanization(held_ln)
+                    if r_t:
+                        held_bg = r_t
+                        held_bg_w = r_w
+                snap = LyricFrameState(
+                    visible=True,
+                    now_pos=now_pos,
+                    line_text=prevs[1],
+                    line_words=held_words,
+                    progress=1.0,
+                    prevs=held_prevs,
+                    upcoming=upcoming,
+                    bg_text=held_bg,
+                    bg_words=held_bg_w,
+                    bg_progress=1.0 if held_bg else 0.0,
+                    lyric_key=self.cur_lyric_key,
+                    line_times=list(self.cur_line_times),
                 )
+                self._last_lyric_snap = snap
+                return snap, paused_at
             if not upcoming[0]:
                 self.cur_lyric_key = None
+                self._last_lyric_snap = None
                 st = _empty_frame()
                 st.now_pos = now_pos
                 st.upcoming = upcoming
                 return st, paused_at
             progress = max(0.0, min(0.99, (now_pos - start_t) / max(0.5, end_t - start_t)))
             self.cur_lyric_key = ("inst", idx)
-            return (
-                LyricFrameState(
-                    visible=True,
-                    now_pos=now_pos,
-                    line_text="",
-                    line_words=[],
-                    progress=progress,
-                    prevs=prevs,
-                    upcoming=upcoming,
-                    bg_text="",
-                    bg_words=[],
-                    bg_progress=0.0,
-                    lyric_key=self.cur_lyric_key,
-                    line_times=list(self.cur_line_times),
-                ),
-                paused_at,
+            snap = LyricFrameState(
+                visible=True,
+                now_pos=now_pos,
+                line_text="",
+                line_words=[],
+                progress=progress,
+                prevs=prevs,
+                upcoming=upcoming,
+                bg_text="",
+                bg_words=[],
+                bg_progress=0.0,
+                lyric_key=self.cur_lyric_key,
+                line_times=list(self.cur_line_times),
             )
+            self._last_lyric_snap = snap
+            return snap, paused_at
 
         if idx == len(lines) - 1 and now_pos > end_t + 1.2:
             self.cur_lyric_key = None
+            self._last_lyric_snap = None
             st = _empty_frame()
             st.now_pos = now_pos
             st.upcoming = upcoming
             return st, paused_at
 
         if not lyrics_result.is_synced:
-            self.cur_lyric_key = (idx, start_t, ln.text)
-            return (
-                LyricFrameState(
-                    visible=True,
-                    now_pos=now_pos,
-                    line_text=ln.text,
-                    line_words=[],
-                    progress=1.0,
-                    prevs=prevs,
-                    upcoming=upcoming,
-                    bg_text=ln.bg_text,
-                    bg_words=[],
-                    bg_progress=0.0,
-                    lyric_key=self.cur_lyric_key,
-                    line_times=list(self.cur_line_times),
-                ),
-                paused_at,
+            rom_t, _ = get_line_romanization(ln) if rom_mode != "off" else ("", [])
+            disp_t = (rom_t or ln.text) if rom_mode == "replace" else ln.text
+            disp_bg = rom_t if (rom_mode == "sub" and rom_t) else ln.bg_text
+            self.cur_lyric_key = (idx, start_t, disp_t, rom_mode)
+            snap = LyricFrameState(
+                visible=True,
+                now_pos=now_pos,
+                line_text=disp_t,
+                line_words=[],
+                progress=1.0,
+                prevs=prevs,
+                upcoming=upcoming,
+                bg_text=disp_bg,
+                bg_words=[],
+                bg_progress=1.0 if disp_bg else 0.0,
+                lyric_key=self.cur_lyric_key,
+                line_times=list(self.cur_line_times),
             )
+            self._last_lyric_snap = snap
+            return snap, paused_at
 
         gap = end_t - start_t
         if idx + 1 < len(lines) and gap > 7.0:
@@ -543,35 +566,52 @@ class LyricsSyncEngine:
             if end_t - inst_start >= 3.5 and now_pos >= inst_start:
                 if not upcoming[0]:
                     self.cur_lyric_key = None
+                    self._last_lyric_snap = None
                     st = _empty_frame()
                     st.now_pos = now_pos
                     st.upcoming = upcoming
                     return st, paused_at
                 progress = max(0.0, min(0.99, (now_pos - inst_start) / (end_t - inst_start)))
                 self.cur_lyric_key = ("inst", idx)
-                return (
-                    LyricFrameState(
-                        visible=True,
-                        now_pos=now_pos,
-                        line_text="",
-                        line_words=[],
-                        progress=progress,
-                        prevs=[prevs[1], ln.text],
-                        upcoming=upcoming,
-                        bg_text="",
-                        bg_words=[],
-                        bg_progress=0.0,
-                        lyric_key=self.cur_lyric_key,
-                        line_times=list(self.cur_line_times),
-                    ),
-                    paused_at,
+                snap = LyricFrameState(
+                    visible=True,
+                    now_pos=now_pos,
+                    line_text="",
+                    line_words=[],
+                    progress=progress,
+                    prevs=[prevs[1], ln.text],
+                    upcoming=upcoming,
+                    bg_text="",
+                    bg_words=[],
+                    bg_progress=0.0,
+                    lyric_key=self.cur_lyric_key,
+                    line_times=list(self.cur_line_times),
                 )
+                self._last_lyric_snap = snap
+                return snap, paused_at
 
         word_pos = now_pos if ln.has_real_words else now_pos_render
-        if ln.words:
+        disp_text = ln.text
+        disp_words = ln.words
+        disp_bg = ln.bg_text
+        disp_bg_words = ln.bg_words
+        rom_applied_sub = False
+        if rom_mode != "off":
+            rom_t, rom_w = get_line_romanization(ln)
+            if rom_t:
+                if rom_mode == "replace":
+                    disp_text = rom_t
+                    if rom_w:
+                        disp_words = rom_w
+                elif rom_mode == "sub":
+                    disp_bg = rom_t
+                    disp_bg_words = rom_w
+                    rom_applied_sub = True
+
+        if disp_words:
             done_chars = 0.0
-            total_chars = max(1, len(ln.text))
-            for sp in ln.words:
+            total_chars = max(1, len(disp_text))
+            for sp in disp_words:
                 if word_pos >= sp.end:
                     done_chars += max(1, sp.char_end - sp.char_start)
                 elif word_pos > sp.start:
@@ -584,25 +624,27 @@ class LyricsSyncEngine:
             progress = max(0.0, min(1.0, (word_pos - start_t) / max(0.3, end_t - start_t)))
 
         bg_progress = 0.0
-        if ln.bg_text:
-            if ln.bg_words:
-                bg_st = ln.bg_words[0].start
-                bg_en = ln.bg_words[-1].end
+        if disp_bg:
+            if disp_bg_words:
+                bg_st = disp_bg_words[0].start
+                bg_en = disp_bg_words[-1].end
                 bg_progress = max(0.0, min(1.0, (word_pos - bg_st) / max(0.2, bg_en - bg_st)))
+            elif rom_applied_sub:
+                bg_progress = progress
             else:
                 bg_progress = max(0.0, min(1.0, (progress - 0.65) / 0.35))
 
-        self.cur_lyric_key = (idx, start_t, ln.text)
+        self.cur_lyric_key = (idx, start_t, disp_text, rom_mode)
         snap = LyricFrameState(
             visible=True,
             now_pos=word_pos,
-            line_text=ln.text,
-            line_words=ln.words,
+            line_text=disp_text,
+            line_words=disp_words,
             progress=progress,
             prevs=prevs,
             upcoming=upcoming,
-            bg_text=ln.bg_text,
-            bg_words=ln.bg_words,
+            bg_text=disp_bg,
+            bg_words=disp_bg_words,
             bg_progress=bg_progress,
             lyric_key=self.cur_lyric_key,
             line_times=list(self.cur_line_times),
