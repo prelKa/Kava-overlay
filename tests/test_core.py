@@ -302,9 +302,15 @@ class TestCoreRefactor(unittest.TestCase):
 
     def test_waiting_approach_ramp_and_render(self) -> None:
         from types import SimpleNamespace
-        import cairo
+        from unittest.mock import MagicMock
+        import cava_overlay.pill as pill_mod
         from cava_overlay.config import APP_SETTINGS
         from cava_overlay.pill import LyricsBar, rounded_rect
+
+        try:
+            import cairo
+        except ImportError:
+            cairo = None
 
         dummy = SimpleNamespace(
             _line_times=[None, None, 40.0, None, None],
@@ -335,11 +341,16 @@ class TestCoreRefactor(unittest.TestCase):
         dummy._line_times = []
         self.assertGreater(dummy._wait_approach_ramp(0.90), 0.60)
 
-        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 160, 60)
-        cr = cairo.Context(surf)
         old_style = APP_SETTINGS.get("pill_wait_style")
         old_morph = APP_SETTINGS.get("pill_wait_morph")
+        old_pill_cairo = pill_mod.cairo
         try:
+            if cairo is not None:
+                surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 160, 60)
+                cr = cairo.Context(surf)
+            else:
+                pill_mod.cairo = MagicMock()
+                cr = MagicMock()
             for m in ("breath", "liquid", "beat", "steady"):
                 APP_SETTINGS["pill_wait_morph"] = m
                 deltas = dummy.waiting_shape_deltas(1.2, 1.0)
@@ -348,6 +359,7 @@ class TestCoreRefactor(unittest.TestCase):
                 APP_SETTINGS["pill_wait_style"] = st
                 dummy.draw_embers(cr, 80.0, 30.0, 1.0, dot_spread=18.0)
         finally:
+            pill_mod.cairo = old_pill_cairo
             if old_style is not None:
                 APP_SETTINGS["pill_wait_style"] = old_style
             if old_morph is not None:

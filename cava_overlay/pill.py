@@ -5,14 +5,32 @@ import math
 import os
 import time
 
-import cairo
-from gi.repository import Gdk, GLib, Gtk, GtkLayerShell, Pango
+try:
+    import cairo
+    import gi
+
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("GtkLayerShell", "0.1")
+    gi.require_version("Pango", "1.0")
+    from gi.repository import Gdk, GLib, Gtk, GtkLayerShell, Pango
+    from .karaoke import KaraokeRenderer
+    from .settings_ui import SettingsPanel
+    _BaseWindow = Gtk.Window
+except (ImportError, ValueError):
+    cairo = None  # type: ignore[assignment]
+    Gdk = None  # type: ignore[assignment]
+    GLib = None  # type: ignore[assignment]
+    Gtk = None  # type: ignore[assignment]
+    GtkLayerShell = None  # type: ignore[assignment]
+    Pango = None  # type: ignore[assignment]
+    KaraokeRenderer = None  # type: ignore[assignment,misc]
+    SettingsPanel = None  # type: ignore[assignment,misc]
+    _BaseWindow = object  # type: ignore[assignment,misc]
 
 from .config import APP_SETTINGS, DEFAULT_SETTINGS, DEFAULT_STOPS, WALLPAPER_DIR, active_pill_geom, ease_in_out_cubic, replace_settings, save_settings
 from .lyrics_models import WordSpan
-from .karaoke import KaraokeRenderer
 from .i18n import tr
-from .settings_ui import SettingsPanel
 from .ui_cairo import (
     compute_seg_drag,
     draw_pill_surface,
@@ -31,7 +49,7 @@ def _fmt_time(sec: float) -> str:
     return f"{h}:{m:02d}:{r:02d}" if h else f"{m}:{r:02d}"
 
 
-class LyricsBar(Gtk.Window):
+class LyricsBar(_BaseWindow):
 
     WIDTH = 1320
     COMPACT_H = 116
